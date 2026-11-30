@@ -34,7 +34,7 @@ from electrum_mars.crypto import hash_160
 from electrum_mars.logging import get_logger
 from electrum_mars.util import bfh, bh2u
 
-from .safety import (btc_window_problem, expected_mars_htlc,
+from .safety import (btc_window_problem, expected_mars_htlc, mars_confirmations_needed,
                      pick_mars_funding, refund_order_problem)
 
 if TYPE_CHECKING:
@@ -366,7 +366,8 @@ class SwapEngine:
 
         candidates = await self._mars_lockbox_outputs(address)
         funding, status = pick_mars_funding(
-            candidates, address, swap.mars_amount_sat, mars_height)
+            candidates, address, swap.mars_amount_sat, mars_height,
+            min_confirmations=mars_confirmations_needed(swap.mars_amount_sat))
         value = None
         if funding:
             value = await self._spv_verified_value(funding, address, swap.mars_amount_sat)

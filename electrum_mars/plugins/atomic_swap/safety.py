@@ -19,6 +19,7 @@ from typing import Iterable, Optional, Tuple
 
 from electrum_mars.atomic_swap_htlc import (BTC_TIMELOCK_BLOCKS, Chain, create_htlc_script,
                                            htlc_to_p2wsh_address)
+from electrum_mars.bitcoin import COIN
 
 BTC_BLOCK_SEC = 600
 MARS_BLOCK_SEC = 123
@@ -31,7 +32,26 @@ MARS_FAST = 0.5
 
 MIN_REFUND_GAP_SEC = 3600       # MARS refund opens >= 1 h after the BTC refund (pessimistic)
 MIN_BTC_WINDOW_SEC = 2 * 3600   # never ask anyone to pay BTC with < 2 h left before its refund
-MARS_MIN_CONFIRMATIONS = 2      # MARS lock must be this deep before the taker pays
+
+# Confirmations the seller's MARS lock needs before the buyer pays BTC, by
+# swap size. Undoing k confirmations means out-mining the whole Marscoin
+# network for about k blocks. Marscoin has about 3.5 TH/s of scrypt, and
+# renting that much for an hour (about 30 blocks) costs roughly $100: a few
+# dollars a block. Small swaps keep a short wait; larger swaps wait longer so
+# the attack costs more. The longest wait, 12 blocks (about 25 minutes at
+# target), fits well inside the slack of a fresh 480-block lock. The mobile
+# app uses the same table.
+#
+#   swap size              confirmations
+#   up to 1,000 MARS             2
+#   up to 10,000 MARS            6
+#   above 10,000 MARS           12
+MARS_CONFIRMATIONS_BY_SIZE = (
+    (1_000 * COIN, 2),
+    (10_000 * COIN, 6),
+    (None, 12),
+)
+MARS_MIN_CONFIRMATIONS = MARS_CONFIRMATIONS_BY_SIZE[0][1]
 MAKER_CLAIM_MARGIN_BLOCKS = 3   # maker claims BTC only if it can confirm before the BTC refund
 
 # Both refund clocks are absolute block heights (CHECKLOCKTIMEVERIFY). A
@@ -41,6 +61,18 @@ MAKER_CLAIM_MARGIN_BLOCKS = 3   # maker claims BTC only if it can confirm before
 LOCKTIME_THRESHOLD = 500_000_000
 MAX_MARS_LOCK_BLOCKS = 1000                     # makers lock 480 blocks
 MAX_BTC_LOCK_BLOCKS = 2 * BTC_TIMELOCK_BLOCKS   # takers lock 24 blocks
+
+
+def mars_confirmations_needed(mars_amount_sat: int) -> int:
+    """Confirmations the MARS lock needs before the buyer pays, for a swap
+    of ``mars_amount_sat`` zubrins. Anything but a positive integer needs
+    the most."""
+    if (not isinstance(mars_amount_sat, int) or isinstance(mars_amount_sat, bool)
+            or mars_amount_sat <= 0):
+        return MARS_CONFIRMATIONS_BY_SIZE[-1][1]
+    for up_to, needed in MARS_CONFIRMATIONS_BY_SIZE:
+        if up_to is None or mars_amount_sat <= up_to:
+            return needed
 
 
 def _hours(sec: float) -> str:

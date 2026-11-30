@@ -31,7 +31,7 @@ from .swap_engine import SwapEngine, SwapData, SwapState, SwapRole
 from .orderbook import OrderBook, SwapOffer
 from .automaker import AutoMaker, AutoMakerConfig
 from .swap_worker import SwapWorker
-from .safety import btc_window_problem, refund_order_problem
+from .safety import btc_window_problem, mars_confirmations_needed, refund_order_problem
 
 if TYPE_CHECKING:
     from electrum_mars.gui.qt.main_window import ElectrumWindow
@@ -1343,6 +1343,7 @@ class BtcPaymentDialog(QDialog):
     def _build_wait(self, layout):
         btc_amount = self.swap.btc_amount_sat / 1e8
         mars_amount = self.swap.mars_amount_sat / 1e8
+        confirmations = mars_confirmations_needed(self.swap.mars_amount_sat)
         header = QLabel('Waiting for the seller to lock MARS')
         header.setFont(QFont('', 14, QFont.Bold))
         header.setAlignment(Qt.AlignCenter)
@@ -1351,9 +1352,10 @@ class BtcPaymentDialog(QDialog):
             f'The seller goes first: they lock {mars_amount:.4f} MARS in a '
             f'lockbox on the Marscoin blockchain that only you can open.\n\n'
             f'Your wallet checks that the lockbox matches the deal, holds the '
-            f'full amount and is confirmed. Only then does it show you where '
-            f'to send {btc_amount:.8f} BTC.\n\n'
-            f'This usually takes a few minutes. You can close this window and '
+            f'full amount and has {confirmations} Marscoin confirmations. Only '
+            f'then does it show you where to send {btc_amount:.8f} BTC.\n\n'
+            f'This takes about {2 * confirmations + 2} minutes; larger swaps '
+            f'wait for more confirmations. You can close this window and '
             f'reopen it from Active Swaps.')
         info.setWordWrap(True)
         layout.addWidget(info)

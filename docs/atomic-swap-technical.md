@@ -390,6 +390,24 @@ that moves through the following transitions.
          +---------------+
 ```
 
+Before the payment window shows the BTC address, the taker proves the
+seller's MARS lock (right lockbox, full amount, SPV proof against its own
+headers) and waits for it to be buried. The depth scales with the swap
+size (`safety.MARS_CONFIRMATIONS_BY_SIZE`):
+
+| Swap size | Marscoin confirmations |
+|---|---|
+| up to 1,000 MARS | 2 |
+| up to 10,000 MARS | 6 |
+| above 10,000 MARS | 12 |
+
+Undoing k confirmations means out-mining the whole Marscoin network for
+about k blocks. Marscoin has about 3.5 TH/s of scrypt; renting that much
+for an hour (about 30 blocks) costs roughly $100, so a few dollars a
+block. Larger swaps therefore wait longer. The longest wait, 12 blocks
+(about 25 minutes at target), fits well inside the slack of a fresh
+480-block lock. The mobile app uses the same table.
+
 ### State storage
 
 Swaps are stored in `~/.electrum-mars/atomic_swaps/atomic_swaps.db`

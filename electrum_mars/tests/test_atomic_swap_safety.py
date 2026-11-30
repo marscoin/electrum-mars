@@ -229,9 +229,9 @@ class TakerHarness(ElectrumTestCase):
         return asyncio.run_coroutine_threadsafe(coro, self.asyncio_loop).result(10)
 
     def new_swap(self, mars_locktime=MARS_H + MARS_MAKER_TIMELOCK_BLOCKS, offer_address='',
-                 btc_height=BTC_H):
+                 btc_height=BTC_H, mars_amount_sat=MARS_SAT):
         return self.engine.create_taker_swap(
-            mars_amount_sat=MARS_SAT, btc_amount_sat=BTC_SAT,
+            mars_amount_sat=mars_amount_sat, btc_amount_sat=BTC_SAT,
             payment_hash160=self.hash160.hex(), peer_pubkey=self.maker.hex(),
             mars_htlc_address=offer_address, mars_htlc_script='',
             mars_locktime=mars_locktime, current_btc_height=btc_height)
@@ -853,3 +853,53 @@ class TestSellerAndRefundsSpendWhatIsLocked(ElectrumTestCase):
         raw = self.engine.btc_monitor.broadcast[-1]
         self.assertTrue(_signed_for(raw, BTC_SAT - 300, bytes.fromhex(swap.btc_htlc_script),
                                     bytes.fromhex(swap.my_pubkey)))
+
+
+# ---------------------------------------------------------------- confirmations by swap size
+
+COIN = 10**8
+
+
+class TestConfirmationsBySize(ElectrumTestCase):
+
+    def test_the_table(self):
+        need = safety.mars_confirmations_needed
+        self.assertEqual(need(1 * COIN), 2)
+        self.assertEqual(need(1_000 * COIN), 2)
+        self.assertEqual(need(1_000 * COIN + 1), 6)
+        self.assertEqual(need(10_000 * COIN), 6)
+        self.assertEqual(need(10_000 * COIN + 1), 12)
+        self.assertEqual(need(1_000_000 * COIN), 12)
+
+    def test_an_amount_that_is_not_a_number_needs_the_most(self):
+        for bad in (None, '100', 0, -1, True, 1e12):
+            self.assertEqual(safety.mars_confirmations_needed(bad), 12, bad)
+
+    def test_the_longest_wait_fits_inside_a_fresh_offer_margin(self):
+        # A fresh 480-block lock has about 128 blocks of slack before the
+        # refund-order check refuses it; the longest wait must be far less.
+        slack = MARS_MAKER_TIMELOCK_BLOCKS - 352
+        self.assertLess(max(c for _, c in safety.MARS_CONFIRMATIONS_BY_SIZE), slack / 4)
+
+
+class TestLargeSwapsWaitLonger(TakerHarness):
+
+    def lock_at_depth(self, amount, depth):
+        swap = self.new_swap(mars_amount_sat=amount)
+        self.lock_mars(swap, value=amount, height=MARS_H - depth + 1)
+        return self.verify(swap)
+
+    def test_small_swap_pays_after_two(self):
+        self.assertTrue(self.lock_at_depth(1_000 * COIN, 2).mars_verified)
+
+    def test_medium_swap_waits_for_six(self):
+        swap = self.lock_at_depth(5_000 * COIN, 5)
+        self.assertFalse(swap.mars_verified)
+        self.assertIn('(5/6)', swap.verify_status)
+        self.assertTrue(self.lock_at_depth(5_000 * COIN, 6).mars_verified)
+
+    def test_large_swap_waits_for_twelve(self):
+        swap = self.lock_at_depth(50_000 * COIN, 11)
+        self.assertFalse(swap.mars_verified)
+        self.assertIn('(11/12)', swap.verify_status)
+        self.assertTrue(self.lock_at_depth(50_000 * COIN, 12).mars_verified)
