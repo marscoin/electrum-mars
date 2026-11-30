@@ -31,7 +31,6 @@ BTC_SLOW = 1.25    # assume Bitcoin blocks may come up to 25% slower than target
 MARS_FAST = 0.5
 
 MIN_REFUND_GAP_SEC = 3600       # MARS refund opens >= 1 h after the BTC refund (pessimistic)
-MIN_BTC_WINDOW_SEC = 2 * 3600   # never ask anyone to pay BTC with < 2 h left before its refund
 
 # Confirmations the seller's MARS lock needs before the buyer pays BTC, by
 # swap size. Undoing k confirmations means out-mining the whole Marscoin
@@ -58,6 +57,13 @@ MARS_MIN_CONFIRMATIONS = MARS_CONFIRMATIONS_BY_SIZE[0][1]
 # BTC and take the MARS too. 12 blocks (about 2 hours) leaves room for slow
 # blocks and fee spikes; with fewer the maker lets the swap unwind.
 MAKER_CLAIM_MARGIN_BLOCKS = 12
+
+# The buyer pays BTC only with at least this many Bitcoin blocks left before
+# its refund opens, and stops showing the address after that. Makers claim
+# only with MAKER_CLAIM_MARGIN_BLOCKS to spare and refuse acceptances with
+# fewer than 16 left; a payment made later would just unwind, and the buyer
+# would wait hours for the refund. The maker's acceptance check uses it too.
+BUYER_PAY_MIN_BLOCKS = 16
 
 # Both refund clocks are absolute block heights (CHECKLOCKTIMEVERIFY). A
 # locktime of 500,000,000 or more is read as a Unix time instead, and
@@ -130,16 +136,17 @@ def refund_order_problem(mars_locktime: int, mars_height: int,
 
 
 def btc_window_problem(btc_locktime: int, btc_height: int) -> Optional[str]:
-    """Return a reason if there is too little time left to pay and claim BTC."""
+    """Return a reason if there is too little time left to pay and claim BTC
+    (fewer than BUYER_PAY_MIN_BLOCKS Bitcoin blocks before the refund)."""
     if not (btc_locktime and _is_height(btc_height)):
         return 'missing Bitcoin block height'
     problem = locktime_problem(btc_locktime, btc_height, MAX_BTC_LOCK_BLOCKS, 'Bitcoin')
     if problem:
         return problem
-    left = (btc_locktime - btc_height) * BTC_BLOCK_SEC
-    if left < MIN_BTC_WINDOW_SEC:
-        return (f'only about {_hours(left)} left before the Bitcoin refund opens '
-                f'(need {_hours(MIN_BTC_WINDOW_SEC)})')
+    left = btc_locktime - btc_height
+    if left < BUYER_PAY_MIN_BLOCKS:
+        return (f'only {left} Bitcoin blocks (about {_hours(left * BTC_BLOCK_SEC)}) '
+                f'left before the Bitcoin refund opens (need {BUYER_PAY_MIN_BLOCKS})')
     return None
 
 

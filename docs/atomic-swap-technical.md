@@ -408,6 +408,12 @@ block. Larger swaps therefore wait longer. The longest wait, 12 blocks
 (about 25 minutes at target), fits well inside the slack of a fresh
 480-block lock. The mobile app uses the same table.
 
+The payment window shows the BTC address only while at least 16 Bitcoin
+blocks remain before the buyer's refund opens (`BUYER_PAY_MIN_BLOCKS`),
+and withdraws it after that. Makers claim only with 12 blocks to spare and
+refuse acceptances with fewer than 16 left, so a later payment would just
+unwind and the buyer would wait hours for the refund.
+
 ### State storage
 
 Swaps are stored in `~/.electrum-mars/atomic_swaps/atomic_swaps.db`

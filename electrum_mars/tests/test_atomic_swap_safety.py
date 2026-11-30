@@ -69,8 +69,9 @@ class TestRefundClocks(ElectrumTestCase):
 
     def test_btc_window(self):
         self.assertIsNone(safety.btc_window_problem(BTC_H + 24, BTC_H))
-        self.assertIsNone(safety.btc_window_problem(BTC_H + 12, BTC_H))   # exactly 2 h
-        self.assertIn('left before', safety.btc_window_problem(BTC_H + 11, BTC_H))
+        self.assertIsNone(safety.btc_window_problem(BTC_H + 16, BTC_H))
+        self.assertIn('left before', safety.btc_window_problem(BTC_H + 15, BTC_H))
+        self.assertIn('left before', safety.btc_window_problem(BTC_H + 12, BTC_H))
 
     def test_maker_claim_margin(self):
         # Claiming reveals the secret; it must confirm long before the
@@ -1113,3 +1114,51 @@ class TestMakerClaimsOnlyWithMargin(ElectrumTestCase):
     def test_lets_the_swap_unwind_with_fewer(self):
         for left in (11, 6, 3, 0):
             self.assertFalse(self.claims_at(left), left)
+
+
+# ---------------------------------------------------------------- buyer's pay window
+
+class TestBuyerPaysOnlyWith16BlocksLeft(TakerHarness):
+    """The maker claims only with 12 blocks to spare and refuses acceptances
+    with fewer than 16 left. A buyer paying later would only see the swap
+    unwind and wait hours for a refund."""
+
+    def test_constants_agree_with_the_maker(self):
+        self.assertEqual(safety.BUYER_PAY_MIN_BLOCKS, 16)
+        self.assertGreater(safety.BUYER_PAY_MIN_BLOCKS, safety.MAKER_CLAIM_MARGIN_BLOCKS)
+        self.assertLess(safety.BUYER_PAY_MIN_BLOCKS, BTC_TIMELOCK_BLOCKS)
+
+    def test_no_address_with_15_blocks_left(self):
+        swap = self.new_swap()
+        self.lock_mars(swap)
+        self.engine.btc_monitor = FakeBtc(height=swap.btc_locktime - 15)
+        swap = self.verify(swap)
+        self.assertFalse(swap.mars_verified)
+        self.assertEqual(swap.state, SwapState.FAILED.value)
+        self.assertIn('need 16', swap.error_msg)
+
+    def test_address_with_16_blocks_left(self):
+        swap = self.new_swap()
+        self.lock_mars(swap)
+        self.engine.btc_monitor = FakeBtc(height=swap.btc_locktime - 16)
+        self.assertTrue(self.verify(swap).mars_verified)
+
+    def test_address_withdrawn_when_the_window_closes(self):
+        swap = self.new_swap()
+        self.lock_mars(swap)
+        swap = self.verify(swap)
+        self.assertTrue(swap.mars_verified)
+        worker = SwapWorker(self.engine)
+        self.engine.btc_monitor = FakeBtc(height=swap.btc_locktime - 16)
+        self.run_coro(worker._advance_taker(self.engine.get_swap(swap.swap_id)))
+        self.assertEqual(self.engine.get_swap(swap.swap_id).state, SwapState.CREATED.value)
+        self.engine.btc_monitor = FakeBtc(height=swap.btc_locktime - 15)
+        self.run_coro(worker._advance_taker(self.engine.get_swap(swap.swap_id)))
+        stopped = self.engine.get_swap(swap.swap_id)
+        self.assertEqual(stopped.state, SwapState.FAILED.value)
+        self.assertTrue(stopped.error_msg.startswith('Do not send BTC'))
+
+    def test_maker_refuses_an_acceptance_with_fewer_than_16_left(self):
+        swap = SimpleNamespace(mars_locktime=MARS_H + MARS_MAKER_TIMELOCK_BLOCKS)
+        self.assertIsNone(SwapWorker._acceptance_problem(swap, {'btc_locktime': BTC_H + 16}, BTC_H, MARS_H))
+        self.assertIsNotNone(SwapWorker._acceptance_problem(swap, {'btc_locktime': BTC_H + 15}, BTC_H, MARS_H))
