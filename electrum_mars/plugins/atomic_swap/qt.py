@@ -73,7 +73,8 @@ class Plugin(BasePlugin):
                 if wallet.has_password():
                     return window.password_dialog()
                 return None
-            worker = SwapWorker(engine, password_getter=password_getter)
+            worker = SwapWorker(engine, password_getter=password_getter,
+                                lock_guard=tab.automaker.allow_lock)
             if network:
                 network.run_from_another_thread(
                     self._start_worker_coro(worker))

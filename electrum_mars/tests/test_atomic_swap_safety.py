@@ -1,4 +1,5 @@
 import asyncio
+import os
 import time
 from types import SimpleNamespace
 
@@ -903,3 +904,182 @@ class TestLargeSwapsWaitLonger(TakerHarness):
         self.assertFalse(swap.mars_verified)
         self.assertIn('(11/12)', swap.verify_status)
         self.assertTrue(self.lock_at_depth(50_000 * COIN, 12).mars_verified)
+
+
+# ---------------------------------------------------------------- Auto-Maker prices and daily limit
+
+from electrum_mars.plugins.atomic_swap import automaker as automaker_module   # noqa: E402
+from electrum_mars.plugins.atomic_swap.automaker import AutoMaker   # noqa: E402
+from electrum_mars.plugins.atomic_swap.orderbook import OrderBook, SwapOffer   # noqa: E402
+
+
+class FakeResponse:
+    def __init__(self, status, body):
+        self.status, self.body = status, body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def json(self, content_type=None):
+        return self.body
+
+
+class FakeHttp:
+    """Stands in for aiohttp.ClientSession: canned answers per URL, and a
+    record of the keyword arguments of every GET."""
+
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return FakeResponse(*self.answers.get(url, (500, None)))
+
+
+def _mars_price(usd):
+    return {'data': {'154': {'quote': {'USD': {'price': usd}}}}}
+
+
+class AutoMakerHarness(ElectrumTestCase):
+
+    def setUp(self):
+        super().setUp()
+        import aiohttp
+        self.wallet = SimpleNamespace(get_balance=lambda: (100_000 * COIN, 0, 0),
+                                      get_receiving_address=lambda: 'maker-address')
+        self.engine = SwapEngine(self.wallet, None, self.electrum_path)
+        self.orderbook = OrderBook()
+        self.automaker = AutoMaker(self.engine, self.orderbook, self.electrum_path)
+        self.automaker.config.enabled = True
+        self.automaker.config.btc_receive_address = _btc_address()
+        self.automaker.config.daily_limit_mars_sat = 1_000 * COIN
+        self.automaker.save_config()
+        self.http = FakeHttp({automaker_module.PRICE_API_URL: (200, _mars_price(0.06)),
+                              automaker_module.BTC_PRICE_API_URL: (200, {'USD': 58_000})})
+        self.real_aiohttp = automaker_module.aiohttp
+        automaker_module.aiohttp = SimpleNamespace(ClientSession=self.http,
+                                                   ClientTimeout=aiohttp.ClientTimeout)
+
+    def tearDown(self):
+        automaker_module.aiohttp = self.real_aiohttp
+        super().tearDown()
+
+    def run_coro(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self.asyncio_loop).result(10)
+
+
+class TestAutoMakerPrices(AutoMakerHarness):
+
+    def test_prices_are_fetched_with_verified_tls(self):
+        import ssl
+        prices = self.run_coro(self.automaker.fetch_market_price())
+        self.assertAlmostEqual(prices['mars_btc'], 0.06 / 58_000)
+        self.assertEqual(len(self.http.calls), 2)
+        for url, kwargs in self.http.calls:
+            context = kwargs.get('ssl')
+            self.assertIsInstance(context, ssl.SSLContext, url)
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED, url)
+            self.assertTrue(context.check_hostname, url)
+
+    def test_no_btc_price_means_no_price(self):
+        for answer in ((500, None), (200, {'EUR': 50_000}), (200, {'USD': 0}),
+                       (200, {'USD': 'lots'}), (200, ['USD'])):
+            self.http.answers[automaker_module.BTC_PRICE_API_URL] = answer
+            self.assertIsNone(self.run_coro(self.automaker.fetch_market_price()), answer)
+
+    def test_no_mars_price_means_no_price(self):
+        for answer in ((500, None), (200, _mars_price(0)), (200, _mars_price(float('nan'))),
+                       (200, {'data': {}})):
+            self.http.answers[automaker_module.PRICE_API_URL] = answer
+            self.assertIsNone(self.run_coro(self.automaker.fetch_market_price()), answer)
+
+    def test_no_offers_without_a_btc_price(self):
+        self.http.answers[automaker_module.BTC_PRICE_API_URL] = (503, None)
+        self.run_coro(self.automaker.create_offers())
+        self.assertEqual(self.orderbook.get_my_offers(), [])
+        self.assertEqual(self.engine.get_all_swaps(), [])
+
+    def test_offers_are_posted_and_marked_as_auto_maker(self):
+        self.run_coro(self.automaker.create_offers())
+        swaps = self.engine.get_all_swaps()
+        self.assertTrue(swaps)
+        self.assertTrue(all(s.auto_maker for s in swaps))
+        self.assertLessEqual(sum(s.mars_amount_sat for s in swaps), 1_000 * COIN)
+
+
+class TestAutoMakerDailyLimit(AutoMakerHarness):
+
+    def swap(self, mars, auto_maker=True):
+        return SimpleNamespace(swap_id=os.urandom(8).hex(), mars_amount_sat=mars * COIN,
+                               auto_maker=auto_maker)
+
+    def test_locks_count_against_the_limit(self):
+        first = self.swap(600)
+        self.assertTrue(self.automaker.allow_lock(first))
+        self.assertTrue(self.automaker.allow_lock(first))   # a retry counts once
+        self.assertEqual(self.automaker.stats.today_mars_sold_sat, 600 * COIN)
+        self.assertFalse(self.automaker.allow_lock(self.swap(600)))
+        self.assertTrue(self.automaker.allow_lock(self.swap(400)))
+        self.assertEqual(self.automaker.get_remaining_daily_limit_sat(), 0)
+        self.assertTrue(self.automaker.allow_lock(self.swap(5_000, auto_maker=False)))
+        self.assertEqual(self.automaker.stats.today_mars_sold_sat, 1_000 * COIN)
+
+    def test_offers_shrink_as_the_day_fills(self):
+        self.automaker.allow_lock(self.swap(700))
+        self.assertEqual(self.automaker.get_remaining_daily_limit_sat(), 300 * COIN)
+        self.assertLessEqual(sum(self.automaker.calculate_offer_sizes()), 300 * COIN)
+
+    def test_the_count_survives_a_restart_and_resets_the_next_day(self):
+        self.automaker.allow_lock(self.swap(700))
+        again = AutoMaker(self.engine, self.orderbook, self.electrum_path)
+        self.assertEqual(again.stats.today_mars_sold_sat, 700 * COIN)
+        again.stats.today_date = '2000-01-01'
+        self.assertEqual(again.get_remaining_daily_limit_sat(), 1_000 * COIN)
+        self.assertEqual(again.stats.today_swap_ids, [])
+
+    def test_offers_are_withdrawn_when_the_day_is_full(self):
+        self.automaker.allow_lock(self.swap(1_000))
+        old = SwapOffer(offer_id='ab' * 16, mars_amount_sat=300 * COIN, btc_amount_sat=30_000,
+                        rate=0.0000001, maker_pubkey='02' + '11' * 32, payment_hash160='22' * 20,
+                        mars_htlc_address='', mars_htlc_script='', mars_locktime=MARS_H + 480,
+                        expires_at=time.time() + 600)
+        self.orderbook.add_my_offer(old)
+        self.run_coro(self.automaker.create_offers())
+        self.assertEqual(self.orderbook.get_my_offers(), [])
+
+    def accepted_maker_swap(self, mars):
+        swap = self.engine.create_maker_swap(mars * COIN, BTC_SAT, MARS_H,
+                                             btc_receive_address=_btc_address(), auto_maker=True)
+        _, taker = generate_keypair()
+        self.engine.set_peer_info(swap.swap_id, taker.hex())
+        swap = self.engine.get_swap(swap.swap_id)
+        swap.btc_htlc_address, swap.btc_locktime = _btc_address(), BTC_H + BTC_TIMELOCK_BLOCKS
+        self.engine.db.save(swap)
+        return swap
+
+    def test_the_worker_does_not_lock_past_the_limit(self):
+        funded = []
+
+        async def fund(swap_id, password=None):
+            funded.append(swap_id)
+        self.engine.fund_mars_htlc = fund
+        worker = SwapWorker(self.engine, lock_guard=self.automaker.allow_lock)
+        first, second = self.accepted_maker_swap(800), self.accepted_maker_swap(800)
+        self.run_coro(worker._advance_maker(first))
+        self.run_coro(worker._advance_maker(second))
+        self.assertEqual(funded, [first.swap_id])
+        refused = self.engine.get_swap(second.swap_id)
+        self.assertEqual(refused.state, SwapState.FAILED.value)
+        self.assertIn('daily limit', refused.error_msg)

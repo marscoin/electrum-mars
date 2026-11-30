@@ -117,6 +117,9 @@ class SwapData:
     mars_verified: bool = False
     verify_status: Optional[str] = None
 
+    # Maker: offered by the Auto-Maker, so its lock counts against the daily limit
+    auto_maker: bool = False
+
 
 _SWAP_FIELDS = None
 
@@ -241,6 +244,7 @@ class SwapEngine:
         btc_amount_sat: int,
         current_mars_height: int,
         btc_receive_address: Optional[str] = None,
+        auto_maker: bool = False,
     ) -> SwapData:
         """Initialize a new swap as maker (selling MARS for BTC).
 
@@ -266,6 +270,7 @@ class SwapEngine:
             mars_locktime=mars_locktime,
             btc_receive_address=btc_receive_address,
             created_at=time.time(),
+            auto_maker=auto_maker,
         )
         self.db.save(swap)
         _logger.info(f"Created maker swap {swap_id}: "

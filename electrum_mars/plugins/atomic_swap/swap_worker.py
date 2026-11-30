@@ -46,14 +46,18 @@ EXPIRED_AGE_SEC = 8 * 3600   # unaccepted offers and taker swaps stop being poll
 class SwapWorker:
     """Drives active swaps forward automatically in the background."""
 
-    def __init__(self, engine: SwapEngine, password_getter=None):
+    def __init__(self, engine: SwapEngine, password_getter=None, lock_guard=None):
         """Args:
             engine: the SwapEngine instance
             password_getter: optional callable returning the wallet password
                 (needed to sign MARS funding/refund transactions)
+            lock_guard: optional callable taking a maker swap just before
+                its MARS is locked; returning False refuses the lock (the
+                Auto-Maker's daily limit)
         """
         self.engine = engine
         self.password_getter = password_getter
+        self.lock_guard = lock_guard
         self._task: Optional[asyncio.Task] = None
         self._running = False
         # Track in-flight operations so we don't double-process
@@ -241,6 +245,14 @@ class SwapWorker:
                 return
             # Never lock Marscoin without a verified Bitcoin contract to be paid into.
             if not swap.btc_htlc_address or not swap.btc_locktime:
+                return
+
+            # The Auto-Maker's daily limit: count this lock or refuse it.
+            if self.lock_guard is not None and not self.lock_guard(swap):
+                swap.state = SwapState.FAILED.value
+                swap.error_msg = 'Auto-Maker daily limit reached; MARS not locked'
+                self.engine.db.save(swap)
+                _logger.warning(f"Maker {swap.swap_id[:8]}: {swap.error_msg}")
                 return
 
             # A taker has accepted — fund the MARS HTLC

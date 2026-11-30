@@ -616,6 +616,17 @@ The Auto-Maker runs as a separate asyncio task alongside the SwapWorker.
 It does not make swap decisions; it just posts offers. The SwapWorker
 handles the actual execution when takers accept.
 
+Both price lookups verify TLS certificates. If either price is missing or
+not a positive number, no offers are posted; the Auto-Maker never guesses
+a price.
+
+The daily limit counts MARS locked by Auto-Maker swaps (marked
+`auto_maker` in the swap db). Just before locking MARS, the SwapWorker asks
+`AutoMaker.allow_lock`: the lock is counted (once per swap, in
+`automaker_stats.json`) or, if it would pass the limit, refused and the
+swap marked failed. Offers are sized to what is left of the day's limit,
+and withdrawn when nothing is left. Offers created by hand are not limited.
+
 ---
 
 ## Refund paths
