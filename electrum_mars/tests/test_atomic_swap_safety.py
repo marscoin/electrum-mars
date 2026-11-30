@@ -73,8 +73,12 @@ class TestRefundClocks(ElectrumTestCase):
         self.assertIn('left before', safety.btc_window_problem(BTC_H + 11, BTC_H))
 
     def test_maker_claim_margin(self):
-        self.assertIsNone(safety.maker_claim_problem(BTC_H + 3, BTC_H))
-        self.assertIsNotNone(safety.maker_claim_problem(BTC_H + 2, BTC_H))
+        # Claiming reveals the secret; it must confirm long before the
+        # buyer's refund opens, even with slow blocks or a fee spike.
+        self.assertEqual(safety.MAKER_CLAIM_MARGIN_BLOCKS, 12)
+        self.assertIsNone(safety.maker_claim_problem(BTC_H + 12, BTC_H))
+        self.assertIsNotNone(safety.maker_claim_problem(BTC_H + 11, BTC_H))
+        self.assertIsNotNone(safety.maker_claim_problem(BTC_H + 3, BTC_H))
         self.assertIn('only 0', safety.maker_claim_problem(BTC_H - 5, BTC_H))
         self.assertIsNotNone(safety.maker_claim_problem(BTC_H + 24, None))
 
@@ -1083,3 +1087,29 @@ class TestAutoMakerDailyLimit(AutoMakerHarness):
         refused = self.engine.get_swap(second.swap_id)
         self.assertEqual(refused.state, SwapState.FAILED.value)
         self.assertIn('daily limit', refused.error_msg)
+
+
+# ---------------------------------------------------------------- maker claim margin
+
+class TestMakerClaimsOnlyWithMargin(ElectrumTestCase):
+
+    def claims_at(self, blocks_left):
+        claimed = []
+
+        async def claim_btc(swap_id):
+            claimed.append(swap_id)
+        engine = SimpleNamespace(btc_monitor=FakeBtc(height=BTC_H + BTC_TIMELOCK_BLOCKS - blocks_left),
+                                 claim_btc=claim_btc)
+        swap = SimpleNamespace(swap_id='aa' * 16, state=SwapState.BTC_LOCKED.value,
+                               btc_claim_txid=None, btc_locktime=BTC_H + BTC_TIMELOCK_BLOCKS)
+        asyncio.run_coroutine_threadsafe(
+            SwapWorker(engine)._advance_maker(swap), self.asyncio_loop).result(10)
+        return bool(claimed)
+
+    def test_claims_with_12_blocks_left(self):
+        self.assertTrue(self.claims_at(12))
+        self.assertTrue(self.claims_at(20))
+
+    def test_lets_the_swap_unwind_with_fewer(self):
+        for left in (11, 6, 3, 0):
+            self.assertFalse(self.claims_at(left), left)

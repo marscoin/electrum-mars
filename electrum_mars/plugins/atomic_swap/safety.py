@@ -52,7 +52,12 @@ MARS_CONFIRMATIONS_BY_SIZE = (
     (None, 12),
 )
 MARS_MIN_CONFIRMATIONS = MARS_CONFIRMATIONS_BY_SIZE[0][1]
-MAKER_CLAIM_MARGIN_BLOCKS = 3   # maker claims BTC only if it can confirm before the BTC refund
+# The maker claims the BTC only with at least this many Bitcoin blocks left
+# before the buyer's refund opens. Claiming reveals the secret; if the claim
+# were still unconfirmed when the refund opens, the buyer could refund the
+# BTC and take the MARS too. 12 blocks (about 2 hours) leaves room for slow
+# blocks and fee spikes; with fewer the maker lets the swap unwind.
+MAKER_CLAIM_MARGIN_BLOCKS = 12
 
 # Both refund clocks are absolute block heights (CHECKLOCKTIMEVERIFY). A
 # locktime of 500,000,000 or more is read as a Unix time instead, and

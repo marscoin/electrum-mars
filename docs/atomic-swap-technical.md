@@ -558,7 +558,10 @@ async def _tick(self):
 - `MARS_LOCKED`: poll mempool.space for BTC HTLC funding. If found, update
   state to `BTC_LOCKED`. Guards against `btc_htlc_address` being `None`.
 - `BTC_LOCKED`: call `claim_btc` — this builds the claim tx, broadcasts
-  via mempool.space, and advances state to `BTC_CLAIMED`.
+  via mempool.space, and advances state to `BTC_CLAIMED`. Only with at
+  least 12 Bitcoin blocks left before the buyer's refund opens
+  (`MAKER_CLAIM_MARGIN_BLOCKS`): the claim reveals the secret and must
+  confirm first. With fewer, the maker lets the swap unwind.
 
 ### Taker state transitions
 
