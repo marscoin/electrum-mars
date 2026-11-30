@@ -6,7 +6,7 @@ from electrum_mars.atomic_swap_htlc import (
     BTC_TIMELOCK_BLOCKS, MARS_MAKER_TIMELOCK_BLOCKS, MARS_TIMELOCK_BLOCKS, Chain,
     create_htlc_script,
     generate_keypair, generate_preimage, htlc_to_p2wsh_address)
-from electrum_mars.crypto import sha256, sha256d
+from electrum_mars.crypto import hash_160, sha256, sha256d
 from electrum_mars.plugins.atomic_swap import safety
 from electrum_mars.plugins.atomic_swap.swap_engine import SwapEngine, SwapRole, SwapState
 from electrum_mars.plugins.atomic_swap.swap_worker import SwapWorker
@@ -512,3 +512,90 @@ class TestTakerRefusesTimestampLocks(TakerHarness):
         swap = self.verify(swap)
         self.assertFalse(swap.mars_verified)
         self.assertEqual(swap.state, SwapState.FAILED.value)
+
+
+# ---------------------------------------------------------------- secrets of any size
+
+class FakeBtcChain:
+    """mempool.space as seen by the buyer: one transaction spends the BTC lock."""
+
+    def __init__(self, address, raw_hex):
+        self.address, self.raw_hex = address, raw_hex
+
+    async def get_address_txs(self, address):
+        return [{'txid': 'cc' * 32, 'vin': [{'prevout': {'scriptpubkey_address': self.address}}]}]
+
+    async def get_tx_hex(self, txid):
+        return self.raw_hex
+
+
+class TestSecretsOfAnySize(ElectrumTestCase):
+    """The lock script hashes whatever it is given and does not check its
+    size. A seller who made the swap hash from a 33-byte secret can claim the
+    BTC with it; the buyer must recognise that secret to claim the MARS."""
+
+    def setUp(self):
+        super().setUp()
+        self.maker_priv, self.maker = generate_keypair()
+        _, self.taker = generate_keypair()
+
+    def btc_claim(self, secret):
+        """The seller's claim of the BTC lock; returns (raw tx, lock address)."""
+        from electrum_mars.atomic_swap_htlc import create_claim_tx
+        script = create_htlc_script(hash_160(secret), recipient_pubkey=self.maker,
+                                    sender_pubkey=self.taker, locktime=BTC_H + BTC_TIMELOCK_BLOCKS)
+        address = htlc_to_p2wsh_address(script, Chain.BTC)
+        tx = create_claim_tx('11' * 32, 0, 50_000, script, secret, self.maker_priv,
+                             address, fee_sat=1_000, destination_is_btc=True)
+        return tx.serialize(), address
+
+    def test_33_byte_secret_is_found(self):
+        from electrum_mars.atomic_swap_htlc import extract_preimage_from_witness
+        secret = bytes(range(33))
+        raw, _ = self.btc_claim(secret)
+        self.assertEqual(extract_preimage_from_witness(raw, hash_160(secret)), secret)
+        self.assertEqual(extract_preimage_from_witness(raw, hash_160(secret).hex()), secret)
+        self.assertEqual(extract_preimage_from_witness(raw), secret)   # hash read from the script
+
+    def test_secret_sizes_up_to_520_bytes(self):
+        from electrum_mars.atomic_swap_htlc import extract_preimage_from_witness
+        for size in (1, 20, 31, 32, 64, 520):
+            secret = bytes([size % 256]) * size
+            raw, _ = self.btc_claim(secret)
+            self.assertEqual(extract_preimage_from_witness(raw, hash_160(secret)), secret, size)
+
+    def test_a_secret_for_another_hash_is_ignored(self):
+        from electrum_mars.atomic_swap_htlc import extract_preimage_from_witness
+        raw, _ = self.btc_claim(bytes(32))
+        self.assertIsNone(extract_preimage_from_witness(raw, hash_160(b'other')))
+
+    def test_claim_refuses_a_secret_that_does_not_open_the_lock(self):
+        from electrum_mars.atomic_swap_htlc import create_claim_tx
+        script = create_htlc_script(hash_160(bytes(32)), recipient_pubkey=self.maker,
+                                    sender_pubkey=self.taker, locktime=BTC_H + BTC_TIMELOCK_BLOCKS)
+        address = htlc_to_p2wsh_address(script, Chain.MARS)
+        for wrong in (bytes(33), b'\x01' * 32, bytes(521)):
+            with self.assertRaises(ValueError):
+                create_claim_tx('11' * 32, 0, MARS_SAT, script, wrong, self.maker_priv, address)
+
+    def test_buyer_worker_finds_a_33_byte_secret(self):
+        secret = b'\x07' * 33
+        raw, address = self.btc_claim(secret)
+        engine = SimpleNamespace(btc_monitor=FakeBtcChain(address, raw))
+        swap = SimpleNamespace(btc_htlc_address=address, payment_hash160=hash_160(secret).hex())
+        found = asyncio.run_coroutine_threadsafe(
+            SwapWorker(engine)._check_for_preimage(swap), self.asyncio_loop).result(10)
+        self.assertEqual(found, secret)
+
+    def test_monitor_finds_a_33_byte_secret(self):
+        from electrum_mars.btc_monitor import BtcMonitor
+        secret = b'\x08' * 33
+        raw, address = self.btc_claim(secret)
+        monitor = BtcMonitor()
+        chain = FakeBtcChain(address, raw)
+        monitor.get_address_txs, monitor.get_tx_hex = chain.get_address_txs, chain.get_tx_hex
+        found = asyncio.run_coroutine_threadsafe(
+            monitor.wait_for_preimage_reveal(address, payment_hash160=hash_160(secret).hex(),
+                                             poll_interval=0.01, timeout=1),
+            self.asyncio_loop).result(10)
+        self.assertEqual(found, secret)

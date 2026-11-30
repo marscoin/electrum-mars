@@ -163,6 +163,29 @@ Revealing the preimage on-chain makes it publicly visible in the transaction
 witness. Any observer can extract it and use it to unlock the counterpart
 HTLC on the other chain.
 
+### Secret size, and what protocol v2 should change
+
+The script checks only `HASH160(preimage)`, not the preimage's size. Our
+makers always use a 32-byte secret, but nothing forces a seller to: one who
+built the swap hash from, say, a 33-byte secret can claim the BTC with it.
+A buyer whose software looked only for 32-byte items would then never see
+the secret and could not claim the MARS.
+
+So buyers accept any witness item of up to 520 bytes (the consensus limit
+for a stack item) whose hash160 equals the swap hash, wherever it sits in
+the witness (`extract_preimage_from_witness`), and the claim builder checks
+the secret against the hash in the script rather than its length
+(`create_claim_tx`). The same secret opens the MARS lock, whose script has
+no size check either.
+
+Protocol v2 should add `OP_SIZE 32 OP_EQUALVERIFY` before `OP_HASH160` in
+the claim branch, as Lightning and most swap protocols do. That changes the
+script and therefore every lock address, so v1 and v2 wallets could not
+trade with each other. It needs a version field in offers and acceptances
+and a period in which wallets understand both, and is left for a
+coordinated upgrade of all clients (desktop, mobile, atomicswapd) and the
+relay.
+
 ### Path 2 — Refund (after timelock)
 
 To spend via this path, the witness stack is:

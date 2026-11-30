@@ -402,7 +402,8 @@ class SwapWorker:
                         tx_hex = await self.engine.btc_monitor.get_tx_hex(
                             tx_info['txid'])
                         if tx_hex:
-                            preimage = extract_preimage_from_witness(tx_hex)
+                            preimage = extract_preimage_from_witness(
+                                tx_hex, swap.payment_hash160)
                             if preimage:
                                 print(f"[SwapWorker] PREIMAGE FOUND: {preimage.hex()[:16]}...")
                                 _logger.info(

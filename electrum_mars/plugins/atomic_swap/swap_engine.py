@@ -74,7 +74,7 @@ class SwapData:
     rate: float                       # BTC per MARS rate
 
     # Preimage (maker generates, taker learns from BTC chain)
-    preimage: Optional[str] = None    # hex, 32 bytes
+    preimage: Optional[str] = None    # hex; 32 bytes from our makers, any size up to 520 opens the lock
     payment_hash160: Optional[str] = None  # hex, 20 bytes
 
     # Keys
@@ -604,7 +604,7 @@ class SwapEngine:
 
         # Wait for preimage on Bitcoin chain
         preimage = await self.btc_monitor.wait_for_preimage_reveal(
-            swap.btc_htlc_address)
+            swap.btc_htlc_address, payment_hash160=swap.payment_hash160)
         if not preimage:
             _logger.warning(f"Swap {swap_id}: preimage reveal timeout")
             return None
