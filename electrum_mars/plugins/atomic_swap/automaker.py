@@ -10,7 +10,8 @@ Turns any Electrum-Mars wallet into a passive market maker that:
 
 Anti-gaming protections:
 - Maximum single swap size (prevents draining)
-- Daily volume limit (caps exposure)
+- Daily volume limit (caps exposure): every MARS lock of an Auto-Maker
+  swap is counted, and the swap worker refuses a lock past the limit
 - Minimum offer size (prevents dust spam)
 - Rate sanity check against market price (rejects stale/manipulated rates)
 - Reserve requirement (never offers 100% of balance)
@@ -19,11 +20,14 @@ Anti-gaming protections:
 import time
 import asyncio
 import json
+import math
 import os
+import ssl
 from typing import Optional, Dict, TYPE_CHECKING
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 
 import aiohttp
+import certifi
 
 from electrum_mars.logging import get_logger
 
@@ -45,6 +49,19 @@ DEFAULT_RESERVE_PERCENT = 20.0     # keep 20% of balance unlocked
 DEFAULT_OFFER_DURATION_HOURS = 0.25  # offers valid for 15 minutes (auto-maker refreshes them)
 DEFAULT_REFRESH_INTERVAL = 300       # refresh price every 5 minutes
 MIN_BALANCE_THRESHOLD = 200        # minimum MARS balance to activate (in MARS)
+
+
+def _tls_context() -> ssl.SSLContext:
+    """Verify the price servers' certificates (certifi's CA list)."""
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+def _positive_price(value) -> Optional[float]:
+    """``value`` as a price, or None unless it is a finite number above zero."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) and value > 0 else None
 
 
 @dataclass
@@ -94,7 +111,9 @@ class AutoMakerStats:
     total_btc_spent_sat: int = 0
     swaps_completed: int = 0
     swaps_failed: int = 0
+    # MARS locked today by Auto-Maker swaps, and which swaps were counted
     today_mars_sold_sat: int = 0
+    today_swap_ids: list = field(default_factory=list)
     today_date: str = ""
     last_price_mars_usd: float = 0.0
     last_price_btc_usd: float = 0.0
@@ -105,6 +124,7 @@ class AutoMakerStats:
         if self.today_date != today:
             self.today_date = today
             self.today_mars_sold_sat = 0
+            self.today_swap_ids = []
 
     @property
     def total_btc_earned(self) -> float:
@@ -148,42 +168,43 @@ class AutoMaker:
     async def fetch_market_price(self) -> Optional[dict]:
         """Fetch current MARS and BTC prices from APIs.
 
-        Returns dict with mars_usd, btc_usd, mars_btc rate.
+        Returns dict with mars_usd, btc_usd, mars_btc rate, or None if
+        either price is unavailable or not a positive number: then no
+        offers are posted. Never guesses a price, and verifies TLS.
         """
+        tls = _tls_context()
         try:
             async with aiohttp.ClientSession(
                     timeout=aiohttp.ClientTimeout(total=15)) as session:
-                # Get MARS price
-                async with session.get(PRICE_API_URL,
-                                       ssl=False) as resp:
-                    if resp.status == 200:
-                        data = await resp.json(content_type=None)
-                        mars_usd = data['data']['154']['quote']['USD']['price']
-                    else:
+                async with session.get(PRICE_API_URL, ssl=tls) as resp:
+                    if resp.status != 200:
+                        _logger.warning(f"MARS price lookup failed: HTTP {resp.status}")
                         return None
-
-                # Get BTC price
-                async with session.get(BTC_PRICE_API_URL) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        btc_usd = data.get('USD', 83000)
-                    else:
-                        btc_usd = 83000  # fallback
-
-                mars_btc = mars_usd / btc_usd
-
-                self.stats.last_price_mars_usd = mars_usd
-                self.stats.last_price_btc_usd = btc_usd
-                self.stats.last_rate_mars_btc = mars_btc
-
-                return {
-                    'mars_usd': mars_usd,
-                    'btc_usd': btc_usd,
-                    'mars_btc': mars_btc,
-                }
+                    data = await resp.json(content_type=None)
+                    mars_usd = _positive_price(data['data']['154']['quote']['USD']['price'])
+                async with session.get(BTC_PRICE_API_URL, ssl=tls) as resp:
+                    if resp.status != 200:
+                        _logger.warning(f"BTC price lookup failed: HTTP {resp.status}")
+                        return None
+                    data = await resp.json(content_type=None)
+                    btc_usd = _positive_price(data.get('USD'))
         except Exception as e:
             _logger.warning(f"Price fetch failed: {e}")
             return None
+        if mars_usd is None or btc_usd is None:
+            _logger.warning(f"Price fetch returned no usable price "
+                            f"(MARS {mars_usd}, BTC {btc_usd})")
+            return None
+
+        mars_btc = mars_usd / btc_usd
+        self.stats.last_price_mars_usd = mars_usd
+        self.stats.last_price_btc_usd = btc_usd
+        self.stats.last_rate_mars_btc = mars_btc
+        return {
+            'mars_usd': mars_usd,
+            'btc_usd': btc_usd,
+            'mars_btc': mars_btc,
+        }
 
     def calculate_offer_rate(self, market_rate: float, selling: bool = True) -> float:
         """Calculate the offer rate with fee spread applied.
@@ -211,6 +232,28 @@ class AutoMaker:
         self.stats.reset_daily()
         remaining = self.config.daily_limit_mars_sat - self.stats.today_mars_sold_sat
         return max(0, remaining)
+
+    def allow_lock(self, swap) -> bool:
+        """Called by the swap worker just before it locks MARS for a maker
+        swap. Counts an Auto-Maker swap against today's limit, or returns
+        False if its lock would go past the limit. Swaps made by hand are
+        not limited. A swap is counted once, however often it is asked."""
+        if not getattr(swap, 'auto_maker', False):
+            return True
+        self.stats.reset_daily()
+        if swap.swap_id in self.stats.today_swap_ids:
+            return True
+        if self.stats.today_mars_sold_sat + swap.mars_amount_sat > self.config.daily_limit_mars_sat:
+            _logger.warning(
+                f"Auto-maker: not locking {swap.mars_amount_sat / 1e8:.0f} MARS for "
+                f"{swap.swap_id[:8]}: daily limit reached "
+                f"({self.stats.today_mars_sold_sat / 1e8:.0f} of "
+                f"{self.config.daily_limit_mars_sat / 1e8:.0f} MARS)")
+            return False
+        self.stats.today_mars_sold_sat += swap.mars_amount_sat
+        self.stats.today_swap_ids.append(swap.swap_id)
+        self._save_stats()
+        return True
 
     def calculate_offer_sizes(self) -> list:
         """Split available balance into tiered ascending offers.
@@ -340,10 +383,6 @@ class AutoMaker:
         market_rate = prices['mars_btc']
         offer_sizes = self.calculate_offer_sizes()
 
-        if not offer_sizes:
-            _logger.info("Auto-maker: no balance available for offers")
-            return
-
         # Check competing offers for pricing
         competing = self._get_competing_offers()
         if competing:
@@ -351,10 +390,24 @@ class AutoMaker:
                 f"Auto-maker: {len(competing)} competing offers, "
                 f"best rate {min(o.rate for o in competing):.10f}")
 
-        # Cancel ALL our old offers — both local and on ElectrumX.
-        # After a restart, the local orderbook is empty but ElectrumX
-        # still has our old offers. Fetch from server, match by our
-        # maker_address, and cancel everything before posting fresh.
+        # Withdraw the old offers before posting fresh ones, and also when
+        # there is nothing left to offer (daily limit used, balance too
+        # low): old offers would be taken and then refused.
+        await self._withdraw_my_offers()
+        if not offer_sizes:
+            _logger.info("Auto-maker: no balance or daily limit left for offers")
+            self._save_stats()
+            return
+
+        await self._post_offers(offer_sizes, market_rate, competing, prices)
+
+    async def _withdraw_my_offers(self):
+        """Cancel ALL our old offers — both local and on ElectrumX.
+
+        After a restart, the local orderbook is empty but ElectrumX
+        still has our old offers. Fetch from server, match by our
+        maker_address, and cancel everything.
+        """
         my_address = self.engine.wallet.get_receiving_address()
 
         # Cancel local offers
@@ -395,6 +448,7 @@ class AutoMaker:
             except Exception as e:
                 _logger.debug(f"Auto-maker: cancel cleanup error: {e}")
 
+    async def _post_offers(self, offer_sizes, market_rate, competing, prices):
         current_height = 0
         if self.engine.network:
             bc = self.engine.network.blockchain()
@@ -418,6 +472,7 @@ class AutoMaker:
                 btc_amount_sat=btc_sat,
                 current_mars_height=current_height,
                 btc_receive_address=self.config.btc_receive_address,
+                auto_maker=True,
             )
 
             from .orderbook import SwapOffer

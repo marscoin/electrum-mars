@@ -181,11 +181,13 @@ class BtcMonitor:
         htlc_address: str,
         poll_interval: float = 30.0,
         timeout: float = 7200.0,
+        payment_hash160=None,
     ) -> Optional[bytes]:
         """Wait for someone to claim an HTLC (revealing the preimage).
 
         Monitors the HTLC address for spending transactions, then
-        extracts the preimage from the witness data.
+        extracts the preimage from the witness data. ``payment_hash160``
+        (bytes or hex) is the swap hash the preimage must open.
 
         Returns:
             preimage bytes if found, None if timeout
@@ -202,7 +204,8 @@ class BtcMonitor:
                         # This tx spends from the HTLC — get the full hex
                         tx_hex = await self.get_tx_hex(tx_info['txid'])
                         if tx_hex:
-                            preimage = extract_preimage_from_witness(tx_hex)
+                            preimage = extract_preimage_from_witness(
+                                tx_hex, payment_hash160)
                             if preimage:
                                 _logger.info(f"Preimage revealed: {preimage.hex()[:16]}...")
                                 return preimage
@@ -212,12 +215,14 @@ class BtcMonitor:
         _logger.warning(f"Preimage reveal timeout: {htlc_address}")
         return None
 
-    async def get_fee_rate(self) -> int:
-        """Get recommended fee rate in sat/vB."""
+    async def get_fee_rate(self, fallback: Optional[int] = 10) -> Optional[int]:
+        """Get recommended fee rate in sat/vB, or ``fallback`` if unknown."""
         result = await self._get("/v1/fees/recommended")
-        if result:
-            return result.get('halfHourFee', 10)
-        return 10  # fallback
+        if isinstance(result, dict):
+            rate = result.get('halfHourFee')
+            if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 0:
+                return rate
+        return fallback
 
     async def broadcast_tx(self, tx_hex: str) -> Optional[str]:
         """Broadcast a raw Bitcoin transaction via mempool.space.

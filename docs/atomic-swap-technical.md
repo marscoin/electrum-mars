@@ -163,6 +163,29 @@ Revealing the preimage on-chain makes it publicly visible in the transaction
 witness. Any observer can extract it and use it to unlock the counterpart
 HTLC on the other chain.
 
+### Secret size, and what protocol v2 should change
+
+The script checks only `HASH160(preimage)`, not the preimage's size. Our
+makers always use a 32-byte secret, but nothing forces a seller to: one who
+built the swap hash from, say, a 33-byte secret can claim the BTC with it.
+A buyer whose software looked only for 32-byte items would then never see
+the secret and could not claim the MARS.
+
+So buyers accept any witness item of up to 520 bytes (the consensus limit
+for a stack item) whose hash160 equals the swap hash, wherever it sits in
+the witness (`extract_preimage_from_witness`), and the claim builder checks
+the secret against the hash in the script rather than its length
+(`create_claim_tx`). The same secret opens the MARS lock, whose script has
+no size check either.
+
+Protocol v2 should add `OP_SIZE 32 OP_EQUALVERIFY` before `OP_HASH160` in
+the claim branch, as Lightning and most swap protocols do. That changes the
+script and therefore every lock address, so v1 and v2 wallets could not
+trade with each other. It needs a version field in offers and acceptances
+and a period in which wallets understand both, and is left for a
+coordinated upgrade of all clients (desktop, mobile, atomicswapd) and the
+relay.
+
 ### Path 2 — Refund (after timelock)
 
 To spend via this path, the witness stack is:
@@ -285,6 +308,14 @@ The client reads the current tip height from mempool.space (for BTC) or
 from its own blockchain object (for MARS) before attempting a refund. The
 network will reject refund txs broadcast too early.
 
+A locktime of 500,000,000 or more is read by both chains as a Unix time,
+not a height, and 500,000,001 is a moment in 1985: such a refund is open at
+once. Before paying, a taker therefore requires each refund time to be a
+height above the current tip: at most 1000 Marscoin blocks ahead for the
+seller's MARS refund and at most 48 Bitcoin blocks ahead for its own BTC
+refund (`safety.locktime_problem`). The maker applies the same rule to the
+taker's BTC refund height before locking MARS.
+
 ---
 
 ## Swap lifecycle and state machine
@@ -359,6 +390,37 @@ that moves through the following transitions.
          +---------------+
 ```
 
+Before the payment window shows the BTC address, the taker proves the
+seller's MARS lock (right lockbox, full amount, SPV proof against its own
+headers) and waits for it to be buried. The depth scales with the swap
+size (`safety.MARS_CONFIRMATIONS_BY_SIZE`):
+
+| Swap size | Marscoin confirmations |
+|---|---|
+| up to 1,000 MARS | 2 |
+| up to 10,000 MARS | 6 |
+| above 10,000 MARS | 12 |
+
+Undoing k confirmations means out-mining the whole Marscoin network for
+about k blocks. Marscoin has about 3.5 TH/s of scrypt; renting that much
+for an hour (about 30 blocks) costs roughly $100, so a few dollars a
+block. Larger swaps therefore wait longer. The longest wait, 12 blocks
+(about 25 minutes at target), fits well inside the slack of a fresh
+480-block lock. The mobile app uses the same table.
+
+The payment window shows the BTC address only while at least 16 Bitcoin
+blocks remain before the buyer's refund opens (`BUYER_PAY_MIN_BLOCKS`),
+and withdraws it after that. Makers claim only with 12 blocks to spare and
+refuse acceptances with fewer than 16 left, so a later payment would just
+unwind and the buyer would wait hours for the refund.
+
+Offers too small to spend are refused. Claiming the MARS pays a fixed
+0.001 MARS fee, so the order book drops offers of at most 0.00100546 MARS,
+and the buyer's wallet stops such a swap before payment. Claiming or
+refunding the BTC pays the current fee rate for about 200 vbytes; on
+acceptance the BTC amount must cover that plus 546 sats, or at least
+20,000 sats when the fee rate cannot be read (`safety.accept_problem`).
+
 ### State storage
 
 Swaps are stored in `~/.electrum-mars/atomic_swaps/atomic_swaps.db`
@@ -375,11 +437,19 @@ Key fields persisted per swap:
 - `peer_pubkey` (populated after offer acceptance)
 - `mars_htlc_script`, `mars_htlc_address`, `mars_locktime`
 - `btc_htlc_script`, `btc_htlc_address`, `btc_locktime`
-- `mars_funding_txid`, `mars_funding_vout`
-- `btc_funding_txid`, `btc_funding_vout`
+- `mars_funding_txid`, `mars_funding_vout`, `mars_funding_value`
+- `btc_funding_txid`, `btc_funding_vout`, `btc_funding_value`
 - `mars_claim_txid`, `btc_claim_txid`
 - `btc_receive_address` (maker — where claimed BTC goes)
 - `created_at`, `updated_at`
+
+The `*_funding_value` fields hold the value of the lock output itself.
+Lock checks accept any output of at least the agreed amount, and a segwit
+signature commits to the exact value it spends, so every claim and refund
+signs this value, never `mars_amount_sat` or `btc_amount_sat`. The buyer
+takes the MARS value from the SPV-verified funding transaction, not from
+the server's listing. Swaps saved by older versions read the value from
+the funding transaction when they are claimed or refunded.
 
 ---
 
@@ -501,7 +571,10 @@ async def _tick(self):
 - `MARS_LOCKED`: poll mempool.space for BTC HTLC funding. If found, update
   state to `BTC_LOCKED`. Guards against `btc_htlc_address` being `None`.
 - `BTC_LOCKED`: call `claim_btc` — this builds the claim tx, broadcasts
-  via mempool.space, and advances state to `BTC_CLAIMED`.
+  via mempool.space, and advances state to `BTC_CLAIMED`. Only with at
+  least 12 Bitcoin blocks left before the buyer's refund opens
+  (`MAKER_CLAIM_MARGIN_BLOCKS`): the claim reveals the secret and must
+  confirm first. With fewer, the maker lets the swap unwind.
 
 ### Taker state transitions
 
@@ -558,6 +631,17 @@ Config fields (persisted in `automaker_config.json` alongside the swap db):
 The Auto-Maker runs as a separate asyncio task alongside the SwapWorker.
 It does not make swap decisions; it just posts offers. The SwapWorker
 handles the actual execution when takers accept.
+
+Both price lookups verify TLS certificates. If either price is missing or
+not a positive number, no offers are posted; the Auto-Maker never guesses
+a price.
+
+The daily limit counts MARS locked by Auto-Maker swaps (marked
+`auto_maker` in the swap db). Just before locking MARS, the SwapWorker asks
+`AutoMaker.allow_lock`: the lock is counted (once per swap, in
+`automaker_stats.json`) or, if it would pass the limit, refused and the
+swap marked failed. Offers are sized to what is left of the day's limit,
+and withdrawn when nothing is left. Offers created by hand are not limited.
 
 ---
 

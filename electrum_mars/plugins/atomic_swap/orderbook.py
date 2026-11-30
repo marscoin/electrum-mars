@@ -16,12 +16,30 @@ Each offer contains:
 
 import time
 import json
+import math
+import re
 from typing import List, Optional, Dict
 from dataclasses import dataclass, asdict
 
 from electrum_mars.logging import get_logger
 
+from .safety import DUST_SAT, MARS_SPEND_FEE_SAT
+
 _logger = get_logger(__name__)
+
+_OFFER_ID = re.compile(r'^[0-9a-f]{8,64}$')
+_PUBKEY = re.compile(r'^0[23][0-9a-f]{64}$')
+_HASH160 = re.compile(r'^[0-9a-f]{40}$')
+LOCKTIME_THRESHOLD = 500_000_000   # at or above: a Unix time, not a block height
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
 
 
 @dataclass
@@ -49,7 +67,54 @@ class SwapOffer:
 
     @classmethod
     def from_json(cls, data: str) -> 'SwapOffer':
-        return cls(**json.loads(data))
+        offer = cls.from_dict(json.loads(data))
+        if offer is None:
+            raise ValueError('malformed swap offer')
+        return offer
+
+    @classmethod
+    def from_dict(cls, d) -> Optional['SwapOffer']:
+        """An offer from a relay or an import, or None if it is malformed.
+
+        Offers are unsigned bulletin-board entries, so every field a buyer
+        builds the swap from is checked. Unknown fields are ignored (newer
+        relays add some), and the rate is worked out from the amounts, never
+        taken from the offer."""
+        if not isinstance(d, dict):
+            return None
+        offer_id, pubkey, hash160 = d.get('offer_id'), d.get('maker_pubkey'), d.get('payment_hash160')
+        mars, btc, locktime = d.get('mars_amount_sat'), d.get('btc_amount_sat'), d.get('mars_locktime')
+        expires_at = d.get('expires_at')
+        if not (isinstance(offer_id, str) and _OFFER_ID.match(offer_id)):
+            return None
+        if not (isinstance(pubkey, str) and _PUBKEY.match(pubkey)):
+            return None
+        if not (isinstance(hash160, str) and _HASH160.match(hash160)):
+            return None
+        # Amounts that would leave nothing to claim after the fees. The
+        # BTC side depends on the fee rate and is checked on acceptance.
+        if not (_is_int(mars) and mars > MARS_SPEND_FEE_SAT + DUST_SAT
+                and _is_int(btc) and btc > DUST_SAT):
+            return None
+        if not (_is_int(locktime) and 0 < locktime < LOCKTIME_THRESHOLD):
+            return None
+        if not _is_number(expires_at):
+            return None
+        text = {}
+        for name in ('mars_htlc_address', 'mars_htlc_script', 'maker_address'):
+            value = d.get(name, '')
+            if not isinstance(value, str):
+                return None
+            text[name] = value
+        last_seen = d.get('last_seen', 0.0)
+        signature = d.get('signature', '')
+        return cls(
+            offer_id=offer_id, mars_amount_sat=mars, btc_amount_sat=btc, rate=btc / mars,
+            maker_pubkey=pubkey, payment_hash160=hash160, mars_locktime=locktime,
+            expires_at=float(expires_at),
+            last_seen=float(last_seen) if _is_number(last_seen) else 0.0,
+            signature=signature if isinstance(signature, str) else '',
+            **text)
 
     @property
     def mars_amount(self) -> float:
@@ -135,12 +200,23 @@ class OrderBook:
         self._cleanup_expired()
         return json.dumps([asdict(o) for o in self._offers.values()], indent=2)
 
-    def import_offers_json(self, data: str):
-        """Import offers from JSON (for manual sharing)."""
+    def import_offers_json(self, data: str) -> int:
+        """Import offers from JSON (for manual sharing). Malformed offers
+        are skipped; returns how many were imported."""
         offers = json.loads(data)
+        if isinstance(offers, dict):
+            offers = [offers]
+        if not isinstance(offers, list):
+            raise ValueError('expected a list of offers')
+        imported = 0
         for o in offers:
-            offer = SwapOffer(**o)
+            offer = SwapOffer.from_dict(o)
+            if offer is None:
+                _logger.info('Skipped a malformed offer in the import')
+                continue
             self.add_offer(offer)
+            imported += 1
+        return imported
 
     async def fetch_from_electrumx(self, network) -> List[SwapOffer]:
         """Fetch offers from ALL connected ElectrumX servers.
@@ -187,8 +263,8 @@ class OrderBook:
                     continue
                 any_server_responded = True
                 for item in result:
-                    oid = item.get('offer_id')
-                    if oid and oid not in merged:
+                    oid = item.get('offer_id') if isinstance(item, dict) else None
+                    if isinstance(oid, str) and oid and oid not in merged:
                         merged[oid] = item
 
             if not any_server_responded:
@@ -207,14 +283,21 @@ class OrderBook:
             if merged:
                 num_servers = sum(1 for r in results
                                   if isinstance(r, list))
+                # One malformed offer must not empty the book: check and
+                # skip offers one by one.
                 offers = []
+                skipped = 0
                 for item in merged.values():
-                    offer = SwapOffer(**item)
+                    offer = SwapOffer.from_dict(item)
+                    if offer is None:
+                        skipped += 1
+                        continue
                     self.add_offer(offer)
                     offers.append(offer)
                 _logger.info(
                     f"Fetched {len(offers)} offers from "
-                    f"{num_servers} ElectrumX server(s)")
+                    f"{num_servers} ElectrumX server(s)"
+                    + (f", skipped {skipped} malformed" if skipped else ""))
                 return offers
             return []
         except Exception as e:

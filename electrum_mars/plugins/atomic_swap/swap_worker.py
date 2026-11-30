@@ -46,14 +46,18 @@ EXPIRED_AGE_SEC = 8 * 3600   # unaccepted offers and taker swaps stop being poll
 class SwapWorker:
     """Drives active swaps forward automatically in the background."""
 
-    def __init__(self, engine: SwapEngine, password_getter=None):
+    def __init__(self, engine: SwapEngine, password_getter=None, lock_guard=None):
         """Args:
             engine: the SwapEngine instance
             password_getter: optional callable returning the wallet password
                 (needed to sign MARS funding/refund transactions)
+            lock_guard: optional callable taking a maker swap just before
+                its MARS is locked; returning False refuses the lock (the
+                Auto-Maker's daily limit)
         """
         self.engine = engine
         self.password_getter = password_getter
+        self.lock_guard = lock_guard
         self._task: Optional[asyncio.Task] = None
         self._running = False
         # Track in-flight operations so we don't double-process
@@ -243,6 +247,14 @@ class SwapWorker:
             if not swap.btc_htlc_address or not swap.btc_locktime:
                 return
 
+            # The Auto-Maker's daily limit: count this lock or refuse it.
+            if self.lock_guard is not None and not self.lock_guard(swap):
+                swap.state = SwapState.FAILED.value
+                swap.error_msg = 'Auto-Maker daily limit reached; MARS not locked'
+                self.engine.db.save(swap)
+                _logger.warning(f"Maker {swap.swap_id[:8]}: {swap.error_msg}")
+                return
+
             # A taker has accepted — fund the MARS HTLC
             self._in_flight.add(swap.swap_id)
             try:
@@ -268,6 +280,7 @@ class SwapWorker:
             if result:
                 swap.btc_funding_txid = result['txid']
                 swap.btc_funding_vout = result['vout']
+                swap.btc_funding_value = result['value']
                 swap.state = SwapState.BTC_LOCKED.value
                 self.engine.db.save(swap)
                 _logger.info(
@@ -314,6 +327,7 @@ class SwapWorker:
             if result:
                 swap.btc_funding_txid = result['txid']
                 swap.btc_funding_vout = result['vout']
+                swap.btc_funding_value = result['value']
                 swap.state = SwapState.BTC_LOCKED.value
                 self.engine.db.save(swap)
                 _logger.info(
@@ -402,7 +416,8 @@ class SwapWorker:
                         tx_hex = await self.engine.btc_monitor.get_tx_hex(
                             tx_info['txid'])
                         if tx_hex:
-                            preimage = extract_preimage_from_witness(tx_hex)
+                            preimage = extract_preimage_from_witness(
+                                tx_hex, swap.payment_hash160)
                             if preimage:
                                 print(f"[SwapWorker] PREIMAGE FOUND: {preimage.hex()[:16]}...")
                                 _logger.info(
@@ -444,14 +459,27 @@ class SwapWorker:
                 f"Taker {swap.swap_id[:8]}: can't find MARS HTLC funding tx yet")
             return
 
+        if (mars_funding['txid'], mars_funding['vout']) != (swap.mars_funding_txid,
+                                                            swap.mars_funding_vout):
+            swap.mars_funding_value = 0   # a value read for another output
         swap.mars_funding_txid = mars_funding['txid']
         swap.mars_funding_vout = mars_funding['vout']
+
+        # Sign the value actually locked: the seller may have locked more
+        # than agreed, and a signature over any other amount is invalid.
+        locked = await self.engine.mars_lock_value(swap)
+        if not locked:
+            _logger.warning(
+                f"Taker {swap.swap_id[:8]}: can't read the locked MARS amount yet")
+            return
+        swap.mars_funding_value = locked
+        self.engine.db.save(swap)
 
         receive_address = self.engine.wallet.get_receiving_address()
         claim_tx = create_claim_tx(
             funding_txid=swap.mars_funding_txid,
             funding_vout=swap.mars_funding_vout,
-            funding_amount_sat=swap.mars_amount_sat,
+            funding_amount_sat=locked,
             witness_script=bfh(swap.mars_htlc_script),
             preimage=preimage,
             claim_privkey=bfh(swap.my_privkey),

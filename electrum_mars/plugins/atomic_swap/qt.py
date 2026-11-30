@@ -31,7 +31,7 @@ from .swap_engine import SwapEngine, SwapData, SwapState, SwapRole
 from .orderbook import OrderBook, SwapOffer
 from .automaker import AutoMaker, AutoMakerConfig
 from .swap_worker import SwapWorker
-from .safety import btc_window_problem, refund_order_problem
+from .safety import accept_problem, mars_confirmations_needed
 
 if TYPE_CHECKING:
     from electrum_mars.gui.qt.main_window import ElectrumWindow
@@ -73,7 +73,8 @@ class Plugin(BasePlugin):
                 if wallet.has_password():
                     return window.password_dialog()
                 return None
-            worker = SwapWorker(engine, password_getter=password_getter)
+            worker = SwapWorker(engine, password_getter=password_getter,
+                                lock_guard=tab.automaker.allow_lock)
             if network:
                 network.run_from_another_thread(
                     self._start_worker_coro(worker))
@@ -98,16 +99,16 @@ class Plugin(BasePlugin):
                 window.tabs.removeTab(idx)
 
 
-def _fetch_btc_height(base_url: str) -> Optional[int]:
-    """Bitcoin tip height from mempool.space, or None. Uses its own
-    monitor: the engine's HTTP session belongs to the network thread."""
+def _fetch_btc(base_url: str, query):
+    """Run one mempool.space query, ``query(monitor)``, or return None. Uses
+    its own monitor: the engine's HTTP session belongs to the network thread."""
     from electrum_mars.btc_monitor import BtcMonitor
     monitor = BtcMonitor()
     monitor.base_url = base_url
 
     async def run():
         try:
-            return await monitor.get_block_height()
+            return await query(monitor)
         finally:
             await monitor.close()
     loop = asyncio.new_event_loop()
@@ -117,6 +118,16 @@ def _fetch_btc_height(base_url: str) -> Optional[int]:
         return None
     finally:
         loop.close()
+
+
+def _fetch_btc_height(base_url: str) -> Optional[int]:
+    """Bitcoin tip height from mempool.space, or None."""
+    return _fetch_btc(base_url, lambda monitor: monitor.get_block_height())
+
+
+def _fetch_btc_fee_rate(base_url: str):
+    """Bitcoin fee rate (sat/vB) from mempool.space, or None."""
+    return _fetch_btc(base_url, lambda monitor: monitor.get_fee_rate(fallback=None))
 
 
 class AtomicSwapTab(QWidget):
@@ -698,7 +709,6 @@ class AtomicSwapTab(QWidget):
         seller; the payment window then waits until the seller's MARS is
         locked on chain and verified before it shows where to send BTC.
         """
-        from electrum_mars.atomic_swap_htlc import BTC_TIMELOCK_BLOCKS
         msg = (
             f'Accept this swap offer?\n\n'
             f'You send: {offer.btc_amount:.8f} BTC\n'
@@ -726,9 +736,10 @@ class AtomicSwapTab(QWidget):
                                 'Could not read the current Bitcoin and Marscoin block '
                                 'heights. Check your connection and try again.')
             return
-        btc_locktime = btc_height + BTC_TIMELOCK_BLOCKS
-        problem = (refund_order_problem(offer.mars_locktime, mars_height, btc_locktime, btc_height)
-                   or btc_window_problem(btc_locktime, btc_height))
+        # Unknown fee rate: accept_problem falls back to a fixed minimum.
+        fee_rate = _fetch_btc_fee_rate(self.engine.btc_monitor.base_url)
+        problem = accept_problem(offer.mars_amount_sat, offer.btc_amount_sat,
+                                 offer.mars_locktime, mars_height, btc_height, fee_rate)
         if problem:
             QMessageBox.warning(self, 'Unsafe offer',
                                 f'This offer is not safe to take: {problem}.')
@@ -1343,6 +1354,7 @@ class BtcPaymentDialog(QDialog):
     def _build_wait(self, layout):
         btc_amount = self.swap.btc_amount_sat / 1e8
         mars_amount = self.swap.mars_amount_sat / 1e8
+        confirmations = mars_confirmations_needed(self.swap.mars_amount_sat)
         header = QLabel('Waiting for the seller to lock MARS')
         header.setFont(QFont('', 14, QFont.Bold))
         header.setAlignment(Qt.AlignCenter)
@@ -1351,9 +1363,10 @@ class BtcPaymentDialog(QDialog):
             f'The seller goes first: they lock {mars_amount:.4f} MARS in a '
             f'lockbox on the Marscoin blockchain that only you can open.\n\n'
             f'Your wallet checks that the lockbox matches the deal, holds the '
-            f'full amount and is confirmed. Only then does it show you where '
-            f'to send {btc_amount:.8f} BTC.\n\n'
-            f'This usually takes a few minutes. You can close this window and '
+            f'full amount and has {confirmations} Marscoin confirmations. Only '
+            f'then does it show you where to send {btc_amount:.8f} BTC.\n\n'
+            f'This takes about {2 * confirmations + 2} minutes; larger swaps '
+            f'wait for more confirmations. You can close this window and '
             f'reopen it from Active Swaps.')
         info.setWordWrap(True)
         layout.addWidget(info)

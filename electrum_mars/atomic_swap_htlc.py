@@ -60,6 +60,13 @@ BTC_TIMELOCK_BLOCKS = 24            # ~4 hours at 10 min/block
 MARS_TIMELOCK_BLOCKS = 234          # ~8 hours at 123 sec/block: older makers' lock
 MARS_MAKER_TIMELOCK_BLOCKS = 480    # ~16 hours at 123 sec/block: what we lock as maker
 
+# A witness stack item handed to a script may be at most 520 bytes
+# (MAX_SCRIPT_ELEMENT_SIZE on both chains). The lock script does not check
+# the secret's size (it has no OP_SIZE 32 OP_EQUALVERIFY), so any item up to
+# this size whose hash160 is the swap hash opens it. Our makers always use
+# 32 bytes, but a buyer must accept whatever opened the seller's lock.
+MAX_SECRET_BYTES = 520
+
 # Bitcoin bech32 HRPs
 BTC_SEGWIT_HRP = "bc"
 BTC_TESTNET_HRP = "tb"
@@ -222,6 +229,24 @@ def verify_htlc_script(
     return True
 
 
+def htlc_payment_hash160(witness_script: bytes) -> Optional[bytes]:
+    """The 20-byte swap hash inside an HTLC script, or None if the script
+    does not match the HTLC template."""
+    try:
+        if not match_script_against_template(witness_script, HTLC_SCRIPT_TEMPLATE):
+            return None
+        return list(script_GetOp(witness_script))[2][1]
+    except Exception:
+        return None
+
+
+def opens_hash(secret, payment_hash160: bytes) -> bool:
+    """True if ``secret`` is a witness item that opens a lock on ``payment_hash160``."""
+    return (isinstance(secret, (bytes, bytearray))
+            and len(secret) <= MAX_SECRET_BYTES
+            and hash_160(bytes(secret)) == payment_hash160)
+
+
 def create_funding_tx(
     wallet,
     htlc_address: str,
@@ -281,7 +306,8 @@ def create_claim_tx(
         funding_vout: output index in funding tx
         funding_amount_sat: amount locked in the HTLC
         witness_script: the HTLC script bytes
-        preimage: the 32-byte preimage that hashes to the hash160 in the script
+        preimage: the secret whose hash160 is the hash in the script; 32
+            bytes from our makers, but any size up to MAX_SECRET_BYTES opens it
         claim_privkey: private key of the recipient (matching recipient_pubkey in script)
         destination_address: where to send the claimed funds
         fee_sat: transaction fee in satoshis
@@ -291,7 +317,14 @@ def create_claim_tx(
 
     Returns:
         Signed transaction ready to broadcast
+
+    Raises:
+        ValueError if ``preimage`` does not open ``witness_script``.
     """
+    script_hash = htlc_payment_hash160(witness_script)
+    if script_hash is None or not opens_hash(preimage, script_hash):
+        raise ValueError("the secret does not open this lock")
+
     # Create input pointing to the HTLC output
     prevout = TxOutpoint(txid=bfh(funding_txid), out_idx=funding_vout)
     txin = PartialTxInput(prevout=prevout)
@@ -454,40 +487,47 @@ def create_refund_tx(
     return tx
 
 
-def extract_preimage_from_witness(tx_hex: str) -> Optional[bytes]:
+def extract_preimage_from_witness(tx_hex: str,
+                                  payment_hash160=None) -> Optional[bytes]:
     """Extract the preimage from a claim transaction's witness data.
 
     When the recipient claims the HTLC, they reveal the preimage in the
     witness stack. This function extracts it so the other party can use
     it to claim their side of the swap.
 
+    Any witness item of up to MAX_SECRET_BYTES whose hash160 is the swap
+    hash counts, whatever its size or position: the lock script does not
+    check the size, so neither may we.
+
     Args:
         tx_hex: raw transaction hex
+        payment_hash160: the swap hash (bytes or hex). If omitted, the hash
+            is read from the HTLC script at the end of each witness.
 
     Returns:
         preimage bytes if found, None otherwise
     """
     from .transaction import Transaction
+    if isinstance(payment_hash160, str):
+        payment_hash160 = bfh(payment_hash160)
     tx = Transaction(tx_hex)
     for txin in tx.inputs():
         # The witness for a claim tx is: [sig, preimage, OP_TRUE, witness_script]
-        # The preimage is the second element (index 1)
         witness_bytes = txin.witness
-        if witness_bytes is None:
+        if not witness_bytes:
             continue
         try:
-            # Parse witness items
             items = _parse_witness(witness_bytes)
-            if len(items) >= 4:
-                potential_preimage = items[1]
-                if len(potential_preimage) == 32:
-                    # Verify it's a valid preimage by checking if hash160 appears in script
-                    h = hash_160(potential_preimage)
-                    witness_script = items[-1]
-                    if h in witness_script:
-                        return potential_preimage
         except Exception:
             continue
+        expected = payment_hash160
+        if expected is None and items:
+            expected = htlc_payment_hash160(items[-1])
+        if not expected:
+            continue
+        for item in items:
+            if opens_hash(item, expected):
+                return bytes(item)
     return None
 
 
