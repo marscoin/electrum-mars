@@ -1162,3 +1162,78 @@ class TestBuyerPaysOnlyWith16BlocksLeft(TakerHarness):
         swap = SimpleNamespace(mars_locktime=MARS_H + MARS_MAKER_TIMELOCK_BLOCKS)
         self.assertIsNone(SwapWorker._acceptance_problem(swap, {'btc_locktime': BTC_H + 16}, BTC_H, MARS_H))
         self.assertIsNotNone(SwapWorker._acceptance_problem(swap, {'btc_locktime': BTC_H + 15}, BTC_H, MARS_H))
+
+
+# ---------------------------------------------------------------- order book: skip bad offers one by one
+
+class FakeRelay:
+    """Marscoin servers answering atomicswap.get_offers."""
+
+    def __init__(self, *answers):
+        import threading
+        self.interfaces_lock = threading.Lock()
+        self.interfaces = {i: SimpleNamespace(session=self._session(a)) for i, a in enumerate(answers)}
+
+    @staticmethod
+    def _session(answer):
+        async def send_request(method, params, timeout=None):
+            assert method == 'atomicswap.get_offers'
+            return answer
+        return SimpleNamespace(send_request=send_request)
+
+
+def _offer(**changes):
+    offer = {'offer_id': os.urandom(16).hex(), 'mars_amount_sat': MARS_SAT, 'btc_amount_sat': BTC_SAT,
+             'rate': BTC_SAT / MARS_SAT, 'maker_pubkey': '02' + '11' * 32,
+             'payment_hash160': '22' * 20, 'mars_htlc_address': '', 'mars_htlc_script': '',
+             'mars_locktime': MARS_H + MARS_MAKER_TIMELOCK_BLOCKS, 'expires_at': time.time() + 600,
+             'maker_address': 'maker', 'last_seen': time.time(), 'signature': ''}
+    offer.update(changes)
+    return offer
+
+
+class TestOrderBookSkipsBadOffers(ElectrumTestCase):
+
+    def fetch(self, *answers):
+        book = OrderBook()
+        asyncio.run_coroutine_threadsafe(
+            book.fetch_from_electrumx(FakeRelay(*answers)), self.asyncio_loop).result(10)
+        return book
+
+    def test_one_malformed_offer_does_not_empty_the_book(self):
+        good = [_offer(), _offer(), _offer(safety={'safe': True}, version=2)]   # unknown fields are fine
+        bad = [_offer(mars_locktime=500_000_001), _offer(maker_pubkey='zz'), 'garbage', None,
+               {'offer_id': 'ab' * 8}, _offer(mars_amount_sat='100')]
+        book = self.fetch(good[:1] + bad + good[1:], [bad[0]], 'not a list')
+        self.assertEqual({o.offer_id for o in book.get_offers()}, {o['offer_id'] for o in good})
+
+    def test_each_malformed_field_is_refused(self):
+        bad_values = {
+            'offer_id': ('', 'XYZ', 'ab', 5, None),
+            'maker_pubkey': ('04' + '11' * 32, '02' + '11' * 31, 'zz', None),
+            'payment_hash160': ('22' * 19, '22' * 21, 'GG' * 20, None),
+            'mars_amount_sat': (0, -1, '100', 1.5, True, None),
+            'btc_amount_sat': (0, -1, '100', 1.5, True, None),
+            'mars_locktime': (0, -1, 500_000_000, 500_000_001, '3000480', 3000480.0, True, None),
+            'expires_at': ('soon', None, float('nan'), True),
+            'mars_htlc_address': (5, None),
+            'maker_address': (5,),
+        }
+        self.assertIsNotNone(SwapOffer.from_dict(_offer()))
+        for field, values in bad_values.items():
+            for value in values:
+                self.assertIsNone(SwapOffer.from_dict(_offer(**{field: value})), (field, value))
+        missing = _offer()
+        del missing['payment_hash160']
+        self.assertIsNone(SwapOffer.from_dict(missing))
+
+    def test_the_rate_is_worked_out_from_the_amounts(self):
+        offer = SwapOffer.from_dict(_offer(rate=1e-12))
+        self.assertEqual(offer.rate, BTC_SAT / MARS_SAT)
+
+    def test_import_skips_bad_offers(self):
+        import json
+        book = OrderBook()
+        good = _offer()
+        book.import_offers_json(json.dumps([good, _offer(mars_locktime=500_000_001), 7]))
+        self.assertEqual([o.offer_id for o in book.get_offers()], [good['offer_id']])
