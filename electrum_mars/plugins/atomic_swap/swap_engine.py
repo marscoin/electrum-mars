@@ -35,7 +35,7 @@ from electrum_mars.logging import get_logger
 from electrum_mars.util import bfh, bh2u
 
 from .safety import (btc_window_problem, expected_mars_htlc, mars_confirmations_needed,
-                     pick_mars_funding, refund_order_problem)
+                     mars_size_problem, pick_mars_funding, refund_order_problem)
 
 if TYPE_CHECKING:
     from electrum_mars.wallet import Abstract_Wallet
@@ -363,8 +363,9 @@ class SwapEngine:
             swap.verify_status = 'Checking the Bitcoin and Marscoin networks…'
             self.db.save(swap)
             return swap
-        problem = (refund_order_problem(swap.mars_locktime, mars_height,
-                                        swap.btc_locktime, btc_height)
+        problem = (mars_size_problem(swap.mars_amount_sat)
+                   or refund_order_problem(swap.mars_locktime, mars_height,
+                                           swap.btc_locktime, btc_height)
                    or btc_window_problem(swap.btc_locktime, btc_height))
         if problem:
             return await self._fail_taker(swap, problem)

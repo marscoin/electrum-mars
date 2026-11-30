@@ -414,6 +414,13 @@ and withdraws it after that. Makers claim only with 12 blocks to spare and
 refuse acceptances with fewer than 16 left, so a later payment would just
 unwind and the buyer would wait hours for the refund.
 
+Offers too small to spend are refused. Claiming the MARS pays a fixed
+0.001 MARS fee, so the order book drops offers of at most 0.00100546 MARS,
+and the buyer's wallet stops such a swap before payment. Claiming or
+refunding the BTC pays the current fee rate for about 200 vbytes; on
+acceptance the BTC amount must cover that plus 546 sats, or at least
+20,000 sats when the fee rate cannot be read (`safety.accept_problem`).
+
 ### State storage
 
 Swaps are stored in `~/.electrum-mars/atomic_swaps/atomic_swaps.db`

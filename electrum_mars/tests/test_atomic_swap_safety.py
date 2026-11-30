@@ -1237,3 +1237,61 @@ class TestOrderBookSkipsBadOffers(ElectrumTestCase):
         good = _offer()
         book.import_offers_json(json.dumps([good, _offer(mars_locktime=500_000_001), 7]))
         self.assertEqual([o.offer_id for o in book.get_offers()], [good['offer_id']])
+
+
+# ---------------------------------------------------------------- offers too small to claim
+
+class TestOffersTooSmallToSpend(ElectrumTestCase):
+    """The MARS claim pays a fixed 0.001 MARS fee; BTC claims and refunds pay
+    the fee rate for about 200 vbytes. What is left must not be dust."""
+
+    def accept(self, mars=MARS_SAT, btc=BTC_SAT, fee_rate=2, locktime=MARS_H + MARS_MAKER_TIMELOCK_BLOCKS):
+        return safety.accept_problem(mars, btc, locktime, MARS_H, BTC_H, fee_rate)
+
+    def test_a_normal_offer_passes(self):
+        self.assertIsNone(self.accept())
+
+    def test_mars_that_the_claim_fee_would_eat(self):
+        self.assertIn('too little MARS', self.accept(mars=100_000 + 546))
+        self.assertIn('too little MARS', self.accept(mars=50_000))
+        self.assertIsNone(self.accept(mars=100_000 + 547))
+
+    def test_btc_measured_against_the_current_fee(self):
+        # 30 sat/vB: a claim or refund costs 6,000 sats; 6,546 is the least that leaves no dust.
+        self.assertIn('too little BTC', self.accept(btc=6_545, fee_rate=30))
+        self.assertIsNone(self.accept(btc=6_546, fee_rate=30))
+        self.assertIsNone(self.accept(btc=1_000, fee_rate=1))
+
+    def test_btc_floor_when_the_fee_is_unknown(self):
+        self.assertIn('too little BTC', self.accept(btc=19_999, fee_rate=None))
+        self.assertIsNone(self.accept(btc=20_000, fee_rate=None))
+
+    def test_other_problems_are_still_found(self):
+        self.assertIn('not a block height', self.accept(locktime=500_000_001))
+        self.assertIn('missing', safety.accept_problem(MARS_SAT, BTC_SAT, MARS_H + 480, MARS_H, None, 2))
+
+    def test_the_order_book_drops_offers_with_nothing_to_claim(self):
+        self.assertIsNone(SwapOffer.from_dict(_offer(mars_amount_sat=100_546)))
+        self.assertIsNone(SwapOffer.from_dict(_offer(btc_amount_sat=546)))
+        self.assertIsNotNone(SwapOffer.from_dict(_offer(mars_amount_sat=100_547, btc_amount_sat=547)))
+
+    def test_fee_rate_lookup_can_report_unknown(self):
+        monitor = BtcMonitor()
+
+        async def nothing(path):
+            return None
+        monitor._get = nothing
+        run = lambda coro: asyncio.run_coroutine_threadsafe(coro, self.asyncio_loop).result(10)
+        self.assertIsNone(run(monitor.get_fee_rate(fallback=None)))
+        self.assertEqual(run(monitor.get_fee_rate()), 10)
+
+
+class TestTakerRefusesTooLittleMars(TakerHarness):
+
+    def test_swap_whose_claim_would_be_dust_fails_before_payment(self):
+        swap = self.new_swap(mars_amount_sat=100_000 + 546)
+        self.lock_mars(swap, value=100_000 + 546)
+        swap = self.verify(swap)
+        self.assertFalse(swap.mars_verified)
+        self.assertEqual(swap.state, SwapState.FAILED.value)
+        self.assertIn('too little MARS', swap.error_msg)

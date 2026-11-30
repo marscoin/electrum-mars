@@ -215,12 +215,14 @@ class BtcMonitor:
         _logger.warning(f"Preimage reveal timeout: {htlc_address}")
         return None
 
-    async def get_fee_rate(self) -> int:
-        """Get recommended fee rate in sat/vB."""
+    async def get_fee_rate(self, fallback: Optional[int] = 10) -> Optional[int]:
+        """Get recommended fee rate in sat/vB, or ``fallback`` if unknown."""
         result = await self._get("/v1/fees/recommended")
-        if result:
-            return result.get('halfHourFee', 10)
-        return 10  # fallback
+        if isinstance(result, dict):
+            rate = result.get('halfHourFee')
+            if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 0:
+                return rate
+        return fallback
 
     async def broadcast_tx(self, tx_hex: str) -> Optional[str]:
         """Broadcast a raw Bitcoin transaction via mempool.space.

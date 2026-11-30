@@ -15,6 +15,7 @@ the maker's MARS is provably locked in the lockbox the taker expects.
 Everything here is a pure function so it can be tested without a network.
 """
 
+import math
 from typing import Iterable, Optional, Tuple
 
 from electrum_mars.atomic_swap_htlc import (BTC_TIMELOCK_BLOCKS, Chain, create_htlc_script,
@@ -86,6 +87,51 @@ def mars_confirmations_needed(mars_amount_sat: int) -> int:
             return needed
 
 
+# A swap must be worth spending at both ends. Claiming the MARS pays a fixed
+# 0.001 MARS fee (create_claim_tx); claiming or refunding the BTC pays the
+# fee rate for about 200 vbytes (claim_btc, refund_btc_htlc). What is left
+# must not be dust. When the Bitcoin fee rate is unknown, BTC amounts below
+# MIN_BTC_SWAP_SAT are refused.
+MARS_SPEND_FEE_SAT = 100_000
+BTC_SPEND_VBYTES = 200
+DUST_SAT = 546
+MIN_BTC_SWAP_SAT = 20_000
+
+
+def _is_amount(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def mars_size_problem(mars_amount_sat) -> Optional[str]:
+    """Return a reason if claiming this much MARS would leave only dust."""
+    if not _is_amount(mars_amount_sat) or mars_amount_sat <= MARS_SPEND_FEE_SAT + DUST_SAT:
+        return (f'too little MARS: claiming it costs {MARS_SPEND_FEE_SAT / 1e8:g} MARS '
+                f'in fees and would leave nothing')
+    return None
+
+
+def btc_size_problem(btc_amount_sat, btc_fee_rate=None) -> Optional[str]:
+    """Return a reason if claiming or refunding this much BTC would leave
+    only dust at ``btc_fee_rate`` (sat/vB), or, with the rate unknown, if it
+    is below MIN_BTC_SWAP_SAT."""
+    if not _is_amount(btc_amount_sat):
+        return 'no valid BTC amount'
+    if (isinstance(btc_fee_rate, (int, float)) and not isinstance(btc_fee_rate, bool)
+            and math.isfinite(btc_fee_rate) and btc_fee_rate > 0):
+        need = math.ceil(btc_fee_rate * BTC_SPEND_VBYTES) + DUST_SAT
+        why = f'at {btc_fee_rate:g} sat/vB'
+    else:
+        need, why = MIN_BTC_SWAP_SAT, 'with the Bitcoin fee unknown'
+    if btc_amount_sat < need:
+        return (f'too little BTC: a claim or refund of {btc_amount_sat} sats would leave '
+                f'dust {why} (need at least {need} sats)')
+    return None
+
+
+def offer_size_problem(mars_amount_sat, btc_amount_sat, btc_fee_rate=None) -> Optional[str]:
+    return mars_size_problem(mars_amount_sat) or btc_size_problem(btc_amount_sat, btc_fee_rate)
+
+
 def _hours(sec: float) -> str:
     return f'{sec / 3600:.1f} h'
 
@@ -148,6 +194,16 @@ def btc_window_problem(btc_locktime: int, btc_height: int) -> Optional[str]:
         return (f'only {left} Bitcoin blocks (about {_hours(left * BTC_BLOCK_SEC)}) '
                 f'left before the Bitcoin refund opens (need {BUYER_PAY_MIN_BLOCKS})')
     return None
+
+
+def accept_problem(mars_amount_sat, btc_amount_sat, mars_locktime,
+                   mars_height: int, btc_height: int, btc_fee_rate=None) -> Optional[str]:
+    """Why a buyer should not accept this offer now, or None. The buyer's
+    BTC refund would open BTC_TIMELOCK_BLOCKS after ``btc_height``."""
+    btc_locktime = btc_height + BTC_TIMELOCK_BLOCKS if _is_height(btc_height) else 0
+    return (offer_size_problem(mars_amount_sat, btc_amount_sat, btc_fee_rate)
+            or refund_order_problem(mars_locktime, mars_height, btc_locktime, btc_height)
+            or btc_window_problem(btc_locktime, btc_height))
 
 
 def maker_claim_problem(btc_locktime: int, btc_height: int) -> Optional[str]:

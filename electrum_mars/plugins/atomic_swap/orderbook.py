@@ -23,6 +23,8 @@ from dataclasses import dataclass, asdict
 
 from electrum_mars.logging import get_logger
 
+from .safety import DUST_SAT, MARS_SPEND_FEE_SAT
+
 _logger = get_logger(__name__)
 
 _OFFER_ID = re.compile(r'^[0-9a-f]{8,64}$')
@@ -89,7 +91,10 @@ class SwapOffer:
             return None
         if not (isinstance(hash160, str) and _HASH160.match(hash160)):
             return None
-        if not (_is_int(mars) and mars > 0 and _is_int(btc) and btc > 0):
+        # Amounts that would leave nothing to claim after the fees. The
+        # BTC side depends on the fee rate and is checked on acceptance.
+        if not (_is_int(mars) and mars > MARS_SPEND_FEE_SAT + DUST_SAT
+                and _is_int(btc) and btc > DUST_SAT):
             return None
         if not (_is_int(locktime) and 0 < locktime < LOCKTIME_THRESHOLD):
             return None
