@@ -406,11 +406,19 @@ Key fields persisted per swap:
 - `peer_pubkey` (populated after offer acceptance)
 - `mars_htlc_script`, `mars_htlc_address`, `mars_locktime`
 - `btc_htlc_script`, `btc_htlc_address`, `btc_locktime`
-- `mars_funding_txid`, `mars_funding_vout`
-- `btc_funding_txid`, `btc_funding_vout`
+- `mars_funding_txid`, `mars_funding_vout`, `mars_funding_value`
+- `btc_funding_txid`, `btc_funding_vout`, `btc_funding_value`
 - `mars_claim_txid`, `btc_claim_txid`
 - `btc_receive_address` (maker — where claimed BTC goes)
 - `created_at`, `updated_at`
+
+The `*_funding_value` fields hold the value of the lock output itself.
+Lock checks accept any output of at least the agreed amount, and a segwit
+signature commits to the exact value it spends, so every claim and refund
+signs this value, never `mars_amount_sat` or `btc_amount_sat`. The buyer
+takes the MARS value from the SPV-verified funding transaction, not from
+the server's listing. Swaps saved by older versions read the value from
+the funding transaction when they are claimed or refunded.
 
 ---
 

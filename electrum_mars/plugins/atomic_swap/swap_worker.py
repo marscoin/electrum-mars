@@ -268,6 +268,7 @@ class SwapWorker:
             if result:
                 swap.btc_funding_txid = result['txid']
                 swap.btc_funding_vout = result['vout']
+                swap.btc_funding_value = result['value']
                 swap.state = SwapState.BTC_LOCKED.value
                 self.engine.db.save(swap)
                 _logger.info(
@@ -314,6 +315,7 @@ class SwapWorker:
             if result:
                 swap.btc_funding_txid = result['txid']
                 swap.btc_funding_vout = result['vout']
+                swap.btc_funding_value = result['value']
                 swap.state = SwapState.BTC_LOCKED.value
                 self.engine.db.save(swap)
                 _logger.info(
@@ -445,14 +447,27 @@ class SwapWorker:
                 f"Taker {swap.swap_id[:8]}: can't find MARS HTLC funding tx yet")
             return
 
+        if (mars_funding['txid'], mars_funding['vout']) != (swap.mars_funding_txid,
+                                                            swap.mars_funding_vout):
+            swap.mars_funding_value = 0   # a value read for another output
         swap.mars_funding_txid = mars_funding['txid']
         swap.mars_funding_vout = mars_funding['vout']
+
+        # Sign the value actually locked: the seller may have locked more
+        # than agreed, and a signature over any other amount is invalid.
+        locked = await self.engine.mars_lock_value(swap)
+        if not locked:
+            _logger.warning(
+                f"Taker {swap.swap_id[:8]}: can't read the locked MARS amount yet")
+            return
+        swap.mars_funding_value = locked
+        self.engine.db.save(swap)
 
         receive_address = self.engine.wallet.get_receiving_address()
         claim_tx = create_claim_tx(
             funding_txid=swap.mars_funding_txid,
             funding_vout=swap.mars_funding_vout,
-            funding_amount_sat=swap.mars_amount_sat,
+            funding_amount_sat=locked,
             witness_script=bfh(swap.mars_htlc_script),
             preimage=preimage,
             claim_privkey=bfh(swap.my_privkey),

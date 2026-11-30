@@ -88,6 +88,9 @@ class SwapData:
     mars_locktime: int = 0
     mars_funding_txid: Optional[str] = None
     mars_funding_vout: int = 0
+    # Value of the lock output, read from the funding transaction. It may
+    # exceed mars_amount_sat; a claim or refund must sign this exact value.
+    mars_funding_value: int = 0
     mars_claim_txid: Optional[str] = None
 
     # BTC HTLC
@@ -96,6 +99,7 @@ class SwapData:
     btc_locktime: int = 0
     btc_funding_txid: Optional[str] = None
     btc_funding_vout: int = 0
+    btc_funding_value: int = 0   # value of the BTC lock output, as for MARS
     btc_claim_txid: Optional[str] = None
 
     # Maker's BTC receive address — where the claimed BTC is sent
@@ -363,12 +367,16 @@ class SwapEngine:
         candidates = await self._mars_lockbox_outputs(address)
         funding, status = pick_mars_funding(
             candidates, address, swap.mars_amount_sat, mars_height)
-        if funding and not await self._spv_verified(funding, address, swap.mars_amount_sat):
-            funding, status = None, 'Verifying the MARS lock against the Marscoin chain…'
+        value = None
+        if funding:
+            value = await self._spv_verified_value(funding, address, swap.mars_amount_sat)
+            if value is None:
+                funding, status = None, 'Verifying the MARS lock against the Marscoin chain…'
         if funding:
             swap.mars_verified = True
             swap.mars_funding_txid = funding['txid']
             swap.mars_funding_vout = funding['vout']
+            swap.mars_funding_value = value
             swap.verify_status = (f"MARS locked and verified "
                                   f"({funding['confirmations']} confirmations)")
             _logger.info(f"Taker {swap.swap_id[:8]}: MARS lock verified, "
@@ -430,31 +438,76 @@ class SwapEngine:
             _logger.debug(f"repair {address[:16]}: {e}")
         return out
 
-    async def _spv_verified(self, funding: dict, address: str, min_amount_sat: int) -> bool:
-        """True if the funding output is real: the transaction itself pays
-        ``address`` at least ``min_amount_sat`` in output ``vout``, and a
-        Merkle proof places it in the block at ``height`` of our own header
-        chain. Nothing here relies on the server's word."""
+    async def _spv_verified_value(self, funding: dict, address: str,
+                                  min_amount_sat: int) -> Optional[int]:
+        """The value of the funding output if it is real, else None. Real
+        means: the transaction itself pays ``address`` at least
+        ``min_amount_sat`` in output ``vout``, and a Merkle proof places it
+        in the block at ``height`` of our own header chain. Nothing here
+        relies on the server's word, including the value returned."""
         from electrum_mars.transaction import Transaction
         from electrum_mars.verifier import SPV
         txid, vout, height = funding['txid'], funding['vout'], funding['height']
         try:
             tx = Transaction(await self.network.get_transaction(txid))
             if tx.txid() != txid:
-                return False
+                return None
             outputs = tx.outputs()
             if vout >= len(outputs) or outputs[vout].address != address \
                     or outputs[vout].value < min_amount_sat:
-                return False
+                return None
             header = self.network.blockchain().read_header(height)
             if header is None:
-                return False
+                return None
             merkle = await self.network.get_merkle_for_transaction(txid, height)
             root = SPV.hash_merkle_root(merkle['merkle'], txid, merkle['pos'])
-            return root == header.get('merkle_root')
+            return outputs[vout].value if root == header.get('merkle_root') else None
         except Exception as e:
             _logger.info(f"SPV check for {txid[:16]} at {height} failed: {e}")
-            return False
+            return None
+
+    async def mars_lock_value(self, swap: SwapData) -> Optional[int]:
+        """The value of the MARS lock output that a claim or refund spends.
+
+        Stored when the lock was verified or funded; for swaps from older
+        versions it is read from the funding transaction itself (its txid
+        must match, and the output must pay the lock address). None if it
+        cannot be read: then nothing should be signed yet."""
+        if swap.mars_funding_value:
+            return swap.mars_funding_value
+        if not swap.mars_funding_txid or self.network is None:
+            return None
+        from electrum_mars.transaction import Transaction
+        try:
+            tx = Transaction(await self.network.get_transaction(swap.mars_funding_txid))
+            outputs = tx.outputs()
+            if tx.txid() != swap.mars_funding_txid or swap.mars_funding_vout >= len(outputs):
+                return None
+            out = outputs[swap.mars_funding_vout]
+            if swap.mars_htlc_address and out.address != swap.mars_htlc_address:
+                return None
+            return out.value
+        except Exception as e:
+            _logger.warning(f"Swap {swap.swap_id[:8]}: cannot read the MARS lock value: {e}")
+            return None
+
+    async def btc_lock_value(self, swap: SwapData) -> Optional[int]:
+        """The value of the BTC lock output, as ``mars_lock_value`` (read
+        from mempool.space for swaps that did not record it)."""
+        if swap.btc_funding_value:
+            return swap.btc_funding_value
+        if not swap.btc_funding_txid:
+            return None
+        try:
+            tx = await self.btc_monitor.get_tx(swap.btc_funding_txid)
+            out = tx['vout'][swap.btc_funding_vout]
+            if out.get('scriptpubkey_address') != swap.btc_htlc_address:
+                return None
+            value = out['value']
+            return value if isinstance(value, int) and value > 0 else None
+        except Exception as e:
+            _logger.warning(f"Swap {swap.swap_id[:8]}: cannot read the BTC lock value: {e}")
+            return None
 
     def set_peer_info(self, swap_id: str, peer_pubkey: str):
         """Set the peer's pubkey after they accept the offer."""
@@ -502,6 +555,7 @@ class SwapEngine:
         for i, o in enumerate(tx.outputs()):
             if o.address == swap.mars_htlc_address:
                 swap.mars_funding_vout = i
+                swap.mars_funding_value = o.value
                 break
         swap.state = SwapState.MARS_LOCKED.value
         self.db.save(swap)
@@ -537,6 +591,7 @@ class SwapEngine:
         if result:
             swap.btc_funding_txid = result['txid']
             swap.btc_funding_vout = result['vout']
+            swap.btc_funding_value = result['value']
             swap.state = SwapState.BTC_LOCKED.value
             self.db.save(swap)
             _logger.info(f"Swap {swap_id}: BTC HTLC funded, txid={result['txid']}")
@@ -565,10 +620,15 @@ class SwapEngine:
                 f"Swap {swap_id}: no BTC receive address set! "
                 f"Cannot claim BTC without a destination.")
 
+        # Sign the value actually locked; the buyer may have paid more.
+        locked = await self.btc_lock_value(swap)
+        if not locked:
+            raise Exception(f"Swap {swap_id}: cannot read the locked BTC amount yet")
+
         claim_tx = create_claim_tx(
             funding_txid=swap.btc_funding_txid,
             funding_vout=swap.btc_funding_vout,
-            funding_amount_sat=swap.btc_amount_sat,
+            funding_amount_sat=locked,
             witness_script=bfh(swap.btc_htlc_script),
             preimage=bfh(swap.preimage),
             claim_privkey=bfh(swap.my_privkey),
@@ -610,13 +670,18 @@ class SwapEngine:
             return None
 
         swap.preimage = preimage.hex()
+        self.db.save(swap)
 
-        # Claim MARS using the preimage
+        # Claim MARS using the preimage, signing the value actually locked
+        locked = await self.mars_lock_value(swap)
+        if not locked:
+            _logger.warning(f"Swap {swap_id}: cannot read the locked MARS amount yet")
+            return None
         my_receive_address = self.wallet.get_receiving_address()
         mars_claim_tx = create_claim_tx(
             funding_txid=swap.mars_funding_txid,
             funding_vout=swap.mars_funding_vout,
-            funding_amount_sat=swap.mars_amount_sat,
+            funding_amount_sat=locked,
             witness_script=bfh(swap.mars_htlc_script),
             preimage=preimage,
             claim_privkey=bfh(swap.my_privkey),
@@ -638,11 +703,14 @@ class SwapEngine:
         if not swap or not swap.mars_funding_txid:
             raise Exception("No MARS funding to refund")
 
+        # Our own lock: if its value was not recorded (older versions) and
+        # cannot be read, it is the amount we funded it with.
+        locked = await self.mars_lock_value(swap) or swap.mars_amount_sat
         my_receive_address = self.wallet.get_receiving_address()
         refund_tx = create_refund_tx(
             funding_txid=swap.mars_funding_txid,
             funding_vout=swap.mars_funding_vout,
-            funding_amount_sat=swap.mars_amount_sat,
+            funding_amount_sat=locked,
             witness_script=bfh(swap.mars_htlc_script),
             refund_privkey=bfh(swap.my_privkey),
             destination_address=my_receive_address,
@@ -684,24 +752,27 @@ class SwapEngine:
         if not swap.btc_htlc_script:
             raise Exception("No BTC HTLC script in swap data")
 
-        # We need to find the actual BTC funding tx — check mempool.space
-        funding_info = await self.btc_monitor.check_htlc_funded(
-            swap.btc_htlc_address,
-            swap.btc_amount_sat,
-            min_confirmations=0,
-        )
-        if not funding_info:
-            # Also try the stored txid (maybe already confirmed and spent?)
-            if swap.btc_funding_txid:
-                funding_info = {
-                    'txid': swap.btc_funding_txid,
-                    'vout': swap.btc_funding_vout,
-                    'value': swap.btc_amount_sat,
-                }
-            else:
-                raise Exception(
-                    f"Cannot find BTC funding tx for {swap.btc_htlc_address}. "
-                    f"Nothing to refund.")
+        # The output to refund: the payment recorded when it arrived, else
+        # the largest output at the lock address, whatever its amount (a
+        # payment short of the agreed amount never started the swap but
+        # must still come back). Sign the value actually locked.
+        funding_info = None
+        if swap.btc_funding_txid:
+            value = await self.btc_lock_value(swap)
+            if value:
+                funding_info = {'txid': swap.btc_funding_txid,
+                                'vout': swap.btc_funding_vout, 'value': value}
+        if funding_info is None:
+            utxos = [u for u in await self.btc_monitor.get_address_utxos(swap.btc_htlc_address)
+                     if isinstance(u.get('value'), int) and u['value'] > 0]
+            if utxos:
+                best = max(utxos, key=lambda u: u['value'])
+                funding_info = {'txid': best['txid'], 'vout': best['vout'],
+                                'value': best['value']}
+        if funding_info is None:
+            raise Exception(
+                f"Cannot find BTC funding tx for {swap.btc_htlc_address}. "
+                f"Nothing to refund.")
 
         # Check we're past the locktime (best effort — Bitcoin node enforces it)
         current_height = await self.btc_monitor.get_block_height()
@@ -719,7 +790,7 @@ class SwapEngine:
         refund_tx = create_refund_tx(
             funding_txid=funding_info['txid'],
             funding_vout=funding_info['vout'],
-            funding_amount_sat=funding_info.get('value', swap.btc_amount_sat),
+            funding_amount_sat=funding_info['value'],
             witness_script=bfh(swap.btc_htlc_script),
             refund_privkey=bfh(swap.my_privkey),
             destination_address=btc_refund_address,

@@ -183,6 +183,10 @@ class FakeNetwork:
         self.interface = SimpleNamespace(session=FakeSession(list(unspent)))
         self.txs = txs or {}
         self.merkle_roots = merkle_roots or {}   # height -> merkle_root in our headers
+        self.broadcast = []
+
+    async def broadcast_transaction(self, tx):
+        self.broadcast.append(tx)
 
     def get_local_height(self):
         return self.height
@@ -599,3 +603,253 @@ class TestSecretsOfAnySize(ElectrumTestCase):
                                              poll_interval=0.01, timeout=1),
             self.asyncio_loop).result(10)
         self.assertEqual(found, secret)
+
+
+# ---------------------------------------------------------------- sign the amount that is locked
+
+def _signed_for(raw_hex: str, value: int, witness_script: bytes, pubkey: bytes) -> bool:
+    """True if the first input's signature commits to an input worth ``value``.
+    A signature over any other amount is invalid on chain."""
+    from electrum_mars.atomic_swap_htlc import _parse_witness
+    from electrum_mars.ecc import ECPubkey, sig_string_from_der_sig
+    from electrum_mars.transaction import PartialTransaction, Transaction
+    from electrum_mars.util import bfh
+    tx = Transaction(raw_hex)
+    sig = _parse_witness(tx.inputs()[0].witness)[0]
+    ptx = PartialTransaction.from_tx(tx)
+    txin = ptx.inputs()[0]
+    txin._trusted_value_sats = value
+    txin.script_type = 'p2wsh'
+    txin.witness_script = witness_script
+    pre_hash = sha256d(bfh(ptx.serialize_preimage(0)))
+    return ECPubkey(pubkey).verify_message_hash(sig_string_from_der_sig(sig[:-1]), pre_hash)
+
+
+def _btc_address() -> str:
+    _, pub = generate_keypair()
+    return htlc_to_p2wsh_address(create_htlc_script(bytes(20), pub, pub, 1), Chain.BTC)
+
+
+def _mars_wallet():
+    _, pub = generate_keypair()
+    address = htlc_to_p2wsh_address(create_htlc_script(bytes(20), pub, pub, 1), Chain.MARS)
+    return SimpleNamespace(get_receiving_address=lambda: address)
+
+
+from electrum_mars.btc_monitor import BtcMonitor   # noqa: E402
+
+
+class FakeMempool(BtcMonitor):
+    """The real BtcMonitor logic over canned mempool.space answers."""
+
+    def __init__(self, height=BTC_H, utxos=(), txs=None, fee_rate=2, preimage=None):
+        super().__init__()
+        self.height, self.utxos, self.txs = height, list(utxos), txs or {}
+        self.fee_rate, self.preimage, self.broadcast = fee_rate, preimage, []
+
+    async def get_block_height(self):
+        return self.height
+
+    async def get_address_utxos(self, address):
+        return list(self.utxos)
+
+    async def get_tx(self, txid):
+        return self.txs.get(txid)
+
+    async def get_fee_rate(self):
+        return self.fee_rate
+
+    async def broadcast_tx(self, tx_hex):
+        self.broadcast.append(tx_hex)
+        return 'ee' * 32
+
+    async def wait_for_preimage_reveal(self, htlc_address, poll_interval=30.0, timeout=7200.0,
+                                       payment_hash160=None):
+        return self.preimage
+
+
+class TestBuyerClaimsWhatIsLocked(TakerHarness):
+    """The lock check accepts any output of at least the agreed amount, so the
+    claim must sign the amount actually locked: a lock funded with one zubrin
+    more would otherwise make the buyer's claim invalid."""
+
+    def setUp(self):
+        super().setUp()
+        self.preimage, self.hash160 = generate_preimage()
+        self.engine.wallet = _mars_wallet()
+
+    def locked_swap(self, value):
+        swap = self.new_swap()
+        self.lock_mars(swap, value=value)
+        swap = self.verify(swap)
+        self.assertTrue(swap.mars_verified)
+        return swap
+
+    def worker_claim(self, swap):
+        swap = self.engine.get_swap(swap.swap_id)
+        self.run_coro(SwapWorker(self.engine)._claim_mars_now(swap, self.preimage))
+        return self.engine.network.broadcast[-1]
+
+    def assert_claim_spends(self, tx, swap, value):
+        self.assertTrue(_signed_for(tx.serialize(), value, bytes.fromhex(swap.mars_htlc_script),
+                                    bytes.fromhex(swap.my_pubkey)))
+        self.assertEqual(tx.outputs()[0].value, value - 100_000)
+
+    def test_verification_records_the_locked_value(self):
+        swap = self.locked_swap(MARS_SAT + 1)
+        self.assertEqual(swap.mars_funding_value, MARS_SAT + 1)
+
+    def test_the_value_comes_from_the_transaction_not_the_server(self):
+        swap = self.new_swap()
+        self.lock_mars(swap, value=MARS_SAT + 5)
+        self.engine.network.interface.session.unspent[0]['value'] = MARS_SAT
+        swap = self.verify(swap)
+        self.assertEqual(swap.mars_funding_value, MARS_SAT + 5)
+
+    def test_claim_signs_the_locked_value(self):
+        swap = self.locked_swap(MARS_SAT + 1)
+        self.assert_claim_spends(self.worker_claim(swap), swap, MARS_SAT + 1)
+
+    def test_exact_lock_still_claims(self):
+        swap = self.locked_swap(MARS_SAT)
+        self.assert_claim_spends(self.worker_claim(swap), swap, MARS_SAT)
+
+    def test_swap_verified_by_an_older_version_reads_the_value_from_the_chain(self):
+        swap = self.locked_swap(MARS_SAT + 9)
+        swap.mars_funding_value = 0
+        self.engine.db.save(swap)
+        self.assert_claim_spends(self.worker_claim(swap), swap, MARS_SAT + 9)
+
+    def test_older_unverified_swap_does_not_reuse_a_stale_value(self):
+        swap = self.new_swap()
+        self.lock_mars(swap, value=MARS_SAT + 4)
+        swap.mars_funding_txid, swap.mars_funding_vout = 'ff' * 32, 0
+        swap.mars_funding_value = MARS_SAT + 99   # read for another output earlier
+        self.engine.db.save(swap)
+        swap = self.engine.get_swap(swap.swap_id)
+        tx = self.worker_claim(swap)
+        swap = self.engine.get_swap(swap.swap_id)
+        self.assertNotEqual(swap.mars_funding_txid, 'ff' * 32)
+        self.assert_claim_spends(tx, swap, MARS_SAT + 4)
+
+    def test_no_claim_while_the_value_is_unknown(self):
+        swap = self.locked_swap(MARS_SAT + 9)
+        swap.mars_funding_value = 0
+        self.engine.db.save(swap)
+        self.engine.network.txs.clear()
+        swap = self.engine.get_swap(swap.swap_id)
+        with self.assertRaises(KeyError):   # the fake network has no such transaction
+            self.run_coro(self.engine.network.get_transaction(swap.mars_funding_txid))
+        self.run_coro(SwapWorker(self.engine)._claim_mars_now(swap, self.preimage))
+        self.assertEqual(self.engine.network.broadcast, [])
+
+    def test_engine_claim_signs_the_locked_value(self):
+        swap = self.locked_swap(MARS_SAT + 2)
+        swap.state = SwapState.BTC_LOCKED.value
+        self.engine.db.save(swap)
+        self.engine.btc_monitor = FakeMempool(preimage=self.preimage)
+        self.run_coro(self.engine.wait_for_preimage_and_claim_mars(swap.swap_id))
+        self.assert_claim_spends(self.engine.network.broadcast[-1], swap, MARS_SAT + 2)
+
+
+class TestSellerAndRefundsSpendWhatIsLocked(ElectrumTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.network = FakeNetwork(MARS_H)
+        self.engine = SwapEngine(_mars_wallet(), self.network, self.electrum_path)
+        self.taker_priv, self.taker = generate_keypair()
+
+    def run_coro(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self.asyncio_loop).result(10)
+
+    def maker_swap(self):
+        """A maker swap with MARS locked and the buyer's BTC contract recorded."""
+        swap = self.engine.create_maker_swap(MARS_SAT, BTC_SAT, MARS_H, btc_receive_address=_btc_address())
+        self.engine.set_peer_info(swap.swap_id, self.taker.hex())
+        swap = self.engine.get_swap(swap.swap_id)
+        script = create_htlc_script(bytes.fromhex(swap.payment_hash160),
+                                    recipient_pubkey=bytes.fromhex(swap.my_pubkey),
+                                    sender_pubkey=self.taker, locktime=BTC_H + BTC_TIMELOCK_BLOCKS)
+        swap.btc_htlc_script = script.hex()
+        swap.btc_htlc_address = htlc_to_p2wsh_address(script, Chain.BTC)
+        swap.btc_locktime = BTC_H + BTC_TIMELOCK_BLOCKS
+        swap.mars_funding_txid, swap.mars_funding_vout = '00' * 32, 0
+        swap.state = SwapState.MARS_LOCKED.value
+        self.engine.db.save(swap)
+        return swap
+
+    def utxo(self, value, confirmed=True, txid='dd' * 32, vout=1):
+        return {'txid': txid, 'vout': vout, 'value': value,
+                'status': {'confirmed': confirmed, 'block_height': BTC_H}}
+
+    def test_seller_records_and_claims_the_locked_btc(self):
+        swap = self.maker_swap()
+        self.engine.btc_monitor = FakeMempool(utxos=[self.utxo(BTC_SAT + 1000)])
+        self.run_coro(SwapWorker(self.engine)._advance_maker(swap))
+        swap = self.engine.get_swap(swap.swap_id)
+        self.assertEqual(swap.state, SwapState.BTC_LOCKED.value)
+        self.assertEqual(swap.btc_funding_value, BTC_SAT + 1000)
+        raw = self.run_coro(self.engine.claim_btc(swap.swap_id))
+        self.assertTrue(_signed_for(raw, BTC_SAT + 1000, bytes.fromhex(swap.btc_htlc_script),
+                                    bytes.fromhex(swap.my_pubkey)))
+
+    def test_seller_swap_from_an_older_version_reads_the_value(self):
+        swap = self.maker_swap()
+        swap.btc_funding_txid, swap.btc_funding_vout = 'dd' * 32, 1
+        swap.state = SwapState.BTC_LOCKED.value
+        self.engine.db.save(swap)
+        self.engine.btc_monitor = FakeMempool(txs={'dd' * 32: {'vout': [
+            {'value': 1, 'scriptpubkey_address': 'bc1qother'},
+            {'value': BTC_SAT + 77, 'scriptpubkey_address': swap.btc_htlc_address}]}})
+        raw = self.run_coro(self.engine.claim_btc(swap.swap_id))
+        self.assertTrue(_signed_for(raw, BTC_SAT + 77, bytes.fromhex(swap.btc_htlc_script),
+                                    bytes.fromhex(swap.my_pubkey)))
+
+    def test_maker_refund_signs_the_locked_value(self):
+        swap = self.maker_swap()
+        swap.mars_funding_value = MARS_SAT + 3
+        self.engine.db.save(swap)
+        self.run_coro(self.engine.refund_mars_htlc(swap.swap_id))
+        tx = self.network.broadcast[-1]
+        self.assertTrue(_signed_for(tx.serialize(), MARS_SAT + 3, bytes.fromhex(swap.mars_htlc_script),
+                                    bytes.fromhex(swap.my_pubkey)))
+
+    def taker_swap(self):
+        _, hash160 = generate_preimage()
+        _, maker = generate_keypair()
+        swap = self.engine.create_taker_swap(
+            mars_amount_sat=MARS_SAT, btc_amount_sat=BTC_SAT, payment_hash160=hash160.hex(),
+            peer_pubkey=maker.hex(), mars_htlc_address='', mars_htlc_script='',
+            mars_locktime=MARS_H + MARS_MAKER_TIMELOCK_BLOCKS, current_btc_height=BTC_H)
+        return swap
+
+    def test_buyer_records_what_it_paid(self):
+        swap = self.taker_swap()
+        swap.mars_verified = True
+        self.engine.db.save(swap)
+        self.engine.btc_monitor = FakeMempool(utxos=[self.utxo(BTC_SAT + 5, confirmed=False)])
+        self.run_coro(SwapWorker(self.engine)._advance_taker(swap))
+        swap = self.engine.get_swap(swap.swap_id)
+        self.assertEqual((swap.state, swap.btc_funding_value), (SwapState.BTC_LOCKED.value, BTC_SAT + 5))
+
+    def test_buyer_refund_signs_the_locked_value(self):
+        swap = self.taker_swap()
+        swap.btc_funding_txid, swap.btc_funding_vout, swap.btc_funding_value = 'dd' * 32, 1, BTC_SAT + 5
+        self.engine.db.save(swap)
+        self.engine.btc_monitor = FakeMempool(height=swap.btc_locktime)
+        self.run_coro(self.engine.refund_btc_htlc(swap.swap_id, _btc_address()))
+        raw = self.engine.btc_monitor.broadcast[-1]
+        self.assertTrue(_signed_for(raw, BTC_SAT + 5, bytes.fromhex(swap.btc_htlc_script),
+                                    bytes.fromhex(swap.my_pubkey)))
+
+    def test_buyer_can_refund_a_payment_short_of_the_agreed_amount(self):
+        # The buyer's wallet took its fee out of the amount; the swap never
+        # started, but the BTC sits in the lock and must come back.
+        swap = self.taker_swap()
+        self.engine.btc_monitor = FakeMempool(height=swap.btc_locktime, utxos=[
+            self.utxo(600, txid='aa' * 32, vout=0), self.utxo(BTC_SAT - 300)])
+        self.run_coro(self.engine.refund_btc_htlc(swap.swap_id, _btc_address()))
+        raw = self.engine.btc_monitor.broadcast[-1]
+        self.assertTrue(_signed_for(raw, BTC_SAT - 300, bytes.fromhex(swap.btc_htlc_script),
+                                    bytes.fromhex(swap.my_pubkey)))
