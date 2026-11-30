@@ -285,6 +285,14 @@ The client reads the current tip height from mempool.space (for BTC) or
 from its own blockchain object (for MARS) before attempting a refund. The
 network will reject refund txs broadcast too early.
 
+A locktime of 500,000,000 or more is read by both chains as a Unix time,
+not a height, and 500,000,001 is a moment in 1985: such a refund is open at
+once. Before paying, a taker therefore requires each refund time to be a
+height above the current tip: at most 1000 Marscoin blocks ahead for the
+seller's MARS refund and at most 48 Bitcoin blocks ahead for its own BTC
+refund (`safety.locktime_problem`). The maker applies the same rule to the
+taker's BTC refund height before locking MARS.
+
 ---
 
 ## Swap lifecycle and state machine

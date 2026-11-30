@@ -17,7 +17,8 @@ Everything here is a pure function so it can be tested without a network.
 
 from typing import Iterable, Optional, Tuple
 
-from electrum_mars.atomic_swap_htlc import Chain, create_htlc_script, htlc_to_p2wsh_address
+from electrum_mars.atomic_swap_htlc import (BTC_TIMELOCK_BLOCKS, Chain, create_htlc_script,
+                                           htlc_to_p2wsh_address)
 
 BTC_BLOCK_SEC = 600
 MARS_BLOCK_SEC = 123
@@ -32,6 +33,14 @@ MIN_REFUND_GAP_SEC = 3600       # MARS refund opens >= 1 h after the BTC refund 
 MIN_BTC_WINDOW_SEC = 2 * 3600   # never ask anyone to pay BTC with < 2 h left before its refund
 MARS_MIN_CONFIRMATIONS = 2      # MARS lock must be this deep before the taker pays
 MAKER_CLAIM_MARGIN_BLOCKS = 3   # maker claims BTC only if it can confirm before the BTC refund
+
+# Both refund clocks are absolute block heights (CHECKLOCKTIMEVERIFY). A
+# locktime of 500,000,000 or more is read as a Unix time instead, and
+# 500,000,001 is a moment in 1985: that refund is open at once. Refund
+# heights must also lie a little above the current tip, never far beyond.
+LOCKTIME_THRESHOLD = 500_000_000
+MAX_MARS_LOCK_BLOCKS = 1000                     # makers lock 480 blocks
+MAX_BTC_LOCK_BLOCKS = 2 * BTC_TIMELOCK_BLOCKS   # takers lock 24 blocks
 
 
 def _hours(sec: float) -> str:
@@ -48,11 +57,34 @@ def mars_refund_seconds(mars_locktime: int, mars_height: int) -> float:
     return max(0, mars_locktime - mars_height) * MARS_BLOCK_SEC * MARS_FAST
 
 
+def _is_height(value) -> bool:
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and 0 < value < LOCKTIME_THRESHOLD)
+
+
+def locktime_problem(locktime, height: int, max_blocks: int, chain: str) -> Optional[str]:
+    """Return a reason unless ``locktime`` is a block height above the tip
+    ``height`` and at most ``max_blocks`` beyond it."""
+    if not _is_height(locktime):
+        return f'the {chain} refund time is not a block height ({locktime!r})'
+    if locktime <= height:
+        return f'the {chain} refund is already open'
+    if locktime > height + max_blocks:
+        return (f'the {chain} refund is {locktime - height} blocks away '
+                f'(at most {max_blocks} expected)')
+    return None
+
+
 def refund_order_problem(mars_locktime: int, mars_height: int,
                          btc_locktime: int, btc_height: int) -> Optional[str]:
     """Return a reason if the refund clocks are unsafe, else None."""
-    if not (mars_locktime and mars_height and btc_locktime and btc_height):
+    if not (mars_locktime and btc_locktime and _is_height(mars_height)
+            and _is_height(btc_height)):
         return 'missing block heights; cannot check the refund times'
+    problem = (locktime_problem(mars_locktime, mars_height, MAX_MARS_LOCK_BLOCKS, 'MARS')
+               or locktime_problem(btc_locktime, btc_height, MAX_BTC_LOCK_BLOCKS, 'Bitcoin'))
+    if problem:
+        return problem
     gap = mars_refund_seconds(mars_locktime, mars_height) - btc_refund_seconds(btc_locktime, btc_height)
     if gap < MIN_REFUND_GAP_SEC:
         return ('the seller could reclaim the MARS too soon after the Bitcoin refund opens '
@@ -62,9 +94,12 @@ def refund_order_problem(mars_locktime: int, mars_height: int,
 
 def btc_window_problem(btc_locktime: int, btc_height: int) -> Optional[str]:
     """Return a reason if there is too little time left to pay and claim BTC."""
-    if not (btc_locktime and btc_height):
+    if not (btc_locktime and _is_height(btc_height)):
         return 'missing Bitcoin block height'
-    left = max(0, btc_locktime - btc_height) * BTC_BLOCK_SEC
+    problem = locktime_problem(btc_locktime, btc_height, MAX_BTC_LOCK_BLOCKS, 'Bitcoin')
+    if problem:
+        return problem
+    left = (btc_locktime - btc_height) * BTC_BLOCK_SEC
     if left < MIN_BTC_WINDOW_SEC:
         return (f'only about {_hours(left)} left before the Bitcoin refund opens '
                 f'(need {_hours(MIN_BTC_WINDOW_SEC)})')

@@ -211,7 +211,8 @@ class FakeBtc:
         return self.paid
 
 
-class TestTakerVerification(ElectrumTestCase):
+class TakerHarness(ElectrumTestCase):
+    """A taker swap against fake Marscoin and Bitcoin networks."""
 
     def setUp(self):
         super().setUp()
@@ -248,6 +249,9 @@ class TestTakerVerification(ElectrumTestCase):
 
     def verify(self, swap):
         return self.run_coro(self.engine.verify_taker_mars_lock(swap.swap_id))
+
+
+class TestTakerVerification(TakerHarness):
 
     def test_waits_until_the_lock_exists(self):
         swap = self.verify(self.new_swap())
@@ -445,3 +449,66 @@ class TestMakerChecksTheBitcoinContract(ElectrumTestCase):
     def test_garbage_is_refused_not_raised(self):
         self.assertIsNotNone(SwapWorker._btc_contract_problem(self.swap, self.acceptance(taker_pubkey='zz')))
         self.assertIsNotNone(SwapWorker._btc_contract_problem(self.swap, self.acceptance(btc_locktime='soon')))
+
+
+# ---------------------------------------------------------------- refund times are block heights
+
+class TestLocktimeIsAHeight(ElectrumTestCase):
+    """A locktime of 500,000,000 or more is a Unix time, not a block height.
+    500,000,001 is a moment in 1985: that refund is open at once."""
+
+    def test_mars_timestamp_is_refused(self):
+        problem = safety.refund_order_problem(500_000_001, MARS_H, BTC_H + BTC_TIMELOCK_BLOCKS, BTC_H)
+        self.assertIn('not a block height', problem)
+
+    def test_mars_refund_more_than_1000_blocks_away_is_refused(self):
+        self.assertIsNone(safety.refund_order_problem(
+            MARS_H + 1000, MARS_H, BTC_H + BTC_TIMELOCK_BLOCKS, BTC_H))
+        self.assertIn('blocks away', safety.refund_order_problem(
+            MARS_H + 1001, MARS_H, BTC_H + BTC_TIMELOCK_BLOCKS, BTC_H))
+
+    def test_mars_refund_already_open_is_refused(self):
+        for locktime in (MARS_H, MARS_H - 1, 1):
+            self.assertIn('already open', safety.refund_order_problem(
+                locktime, MARS_H, BTC_H + BTC_TIMELOCK_BLOCKS, BTC_H), locktime)
+
+    def test_btc_timestamp_is_refused(self):
+        self.assertIn('not a block height', safety.refund_order_problem(
+            MARS_H + MARS_MAKER_TIMELOCK_BLOCKS, MARS_H, 500_000_001, BTC_H))
+        self.assertIn('not a block height', safety.btc_window_problem(500_000_001, BTC_H))
+
+    def test_btc_refund_bounds(self):
+        self.assertIsNone(safety.btc_window_problem(BTC_H + 2 * BTC_TIMELOCK_BLOCKS, BTC_H))
+        self.assertIn('blocks away', safety.btc_window_problem(BTC_H + 2 * BTC_TIMELOCK_BLOCKS + 1, BTC_H))
+        self.assertIn('already open', safety.btc_window_problem(BTC_H, BTC_H))
+
+    def test_values_that_are_not_integers_are_refused_not_raised(self):
+        for bad in ('3000480', 3000480.0, True, None, -5):
+            self.assertIsNotNone(safety.refund_order_problem(
+                bad, MARS_H, BTC_H + BTC_TIMELOCK_BLOCKS, BTC_H), bad)
+            self.assertIsNotNone(safety.refund_order_problem(
+                MARS_H + MARS_MAKER_TIMELOCK_BLOCKS, MARS_H, bad, BTC_H), bad)
+
+    def test_maker_refuses_a_timestamp_btc_refund(self):
+        swap = SimpleNamespace(mars_locktime=MARS_H + MARS_MAKER_TIMELOCK_BLOCKS)
+        self.assertIsNotNone(SwapWorker._acceptance_problem(
+            swap, {'btc_locktime': 500_000_001}, BTC_H, MARS_H))
+
+
+class TestTakerRefusesTimestampLocks(TakerHarness):
+    """The whole taker check, with an offer whose MARS refund is a timestamp."""
+
+    def test_timestamp_offer_fails_before_payment(self):
+        swap = self.new_swap(mars_locktime=500_000_001)
+        self.lock_mars(swap)
+        swap = self.verify(swap)
+        self.assertFalse(swap.mars_verified)
+        self.assertEqual(swap.state, SwapState.FAILED.value)
+        self.assertIn('not a block height', swap.error_msg)
+
+    def test_far_future_offer_fails_before_payment(self):
+        swap = self.new_swap(mars_locktime=MARS_H + 5000)
+        self.lock_mars(swap)
+        swap = self.verify(swap)
+        self.assertFalse(swap.mars_verified)
+        self.assertEqual(swap.state, SwapState.FAILED.value)
