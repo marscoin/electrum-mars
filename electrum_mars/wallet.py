@@ -2319,7 +2319,31 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                     return addr
                 else:
                     choice = addr
+        if self.adb.is_used(choice):
+            self.logger.warning(
+                "All receiving addresses in the current gap limit have prior history; "
+                "reusing %s exposes its public key once spent (prefer a fresh HD address).",
+                choice,
+            )
         return choice
+
+    def needs_hd_sweep_warning(self) -> bool:
+        """True for spendable imported-key wallets that cannot derive fresh HD change addresses."""
+        return not self.is_deterministic() and not self.is_watching_only()
+
+    def get_address_hygiene_warning(self) -> Optional[str]:
+        """Return a short user-facing warning when wallet configuration promotes address reuse."""
+        if self.needs_hd_sweep_warning():
+            return _(
+                "Imported-key wallet: cannot derive fresh change addresses (change reuse is on by default), "
+                "which exposes your public keys once spent. Sweep funds into a standard HD seed wallet."
+            )
+        if self.is_deterministic() and not self.use_change:
+            return _(
+                "Change addresses are turned off: spending will send change back to reused addresses "
+                "and expose public keys. Re-enable 'Use change addresses' in Preferences."
+            )
+        return None
 
     def create_new_address(self, for_change: bool = False):
         raise Exception("this wallet cannot generate new addresses")
