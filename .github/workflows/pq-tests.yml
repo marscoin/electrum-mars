@@ -1,0 +1,57 @@
+name: PQ Cryptography & Wallet Tests
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+
+concurrency:
+  group: pq-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pq-tests:
+    name: PQ SLH-DSA & Migration Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install native secp256k1 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsecp256k1-dev
+          cp -L /usr/lib/x86_64-linux-gnu/libsecp256k1.so electrum_mars/libsecp256k1.so.0
+
+      - name: Install native secp256k1 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install secp256k1
+          cp -L "$(brew --prefix secp256k1)/lib/libsecp256k1.dylib" electrum_mars/libsecp256k1.0.dylib
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install cryptography pyaes scrypt aiohttp aiohttp-socks \
+            'aiorpcx>=0.22,<0.26' dnspython 'protobuf>=3.12,<4' certifi attrs bitstring
+
+      - name: Verify vendored slhdsa-c manifest & build libslhdsa
+        run: |
+          bash contrib/check_slhdsa_vendor.sh
+          bash contrib/make_libslhdsa.sh
+
+      - name: Run WO-028 PQ unit, ACVP, PQ HD, sighash, and migration tests
+        env:
+          PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+        run: |
+          python -m unittest electrum_mars.tests.test_pq -v
