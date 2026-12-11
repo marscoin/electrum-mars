@@ -57,7 +57,14 @@ class AbstractNet:
     GENESIS: str
     BLOCK_HEIGHT_FIRST_LIGHTNING_CHANNELS: int = 0
     BIP44_COIN_TYPE: int
+    PQ_COIN_TYPE: int = 1
+    PQ_ACTIVATION_HEIGHT: int = 0  # 0 = inactive until scheduled (buried height, D-02)
     LN_REALM_BYTE: int
+
+    @classmethod
+    def is_pq_active(cls, height: int) -> bool:
+        """Whether P2WPQH (witness v2) consensus rules are active at `height`."""
+        return cls.PQ_ACTIVATION_HEIGHT > 0 and height >= cls.PQ_ACTIVATION_HEIGHT
 
     @classmethod
     def max_checkpoint(cls) -> int:
@@ -100,6 +107,8 @@ class BitcoinMainnet(AbstractNet):
     }
     XPUB_HEADERS_INV = inv_dict(XPUB_HEADERS)
     BIP44_COIN_TYPE = 2
+    PQ_COIN_TYPE = 107
+    PQ_ACTIVATION_HEIGHT = 0  # Mainnet H_pq scheduled in v29.0.0 release (WO-027)
     LN_REALM_BYTE = 0
     LN_DNS_SEEDS = [
         'mars.nodes.lightning.directory.',
@@ -149,8 +158,23 @@ class BitcoinRegtest(BitcoinTestnet):
     NET_NAME = "regtest"
     SEGWIT_HRP = "rmars"
     BOLT11_HRP = SEGWIT_HRP
+    PQ_COIN_TYPE = 1
+    PQ_ACTIVATION_HEIGHT = 1
     GENESIS = "530827f38f93b43ed12af0b3ad25a288dc02ed74d6d7857862df51fc56c416f9"
     DEFAULT_SERVERS = read_json('servers_regtest.json', {})
+    CHECKPOINTS = []
+    LN_DNS_SEEDS = []
+
+
+class BitcoinMarsqnet(BitcoinTestnet):
+
+    NET_NAME = "marsqnet"
+    SEGWIT_HRP = "mqt"
+    BOLT11_HRP = SEGWIT_HRP
+    PQ_COIN_TYPE = 1
+    PQ_ACTIVATION_HEIGHT = 1
+    GENESIS = "06e005f86644f15d2e4c62b59a038c798a3b0816ba58dcc8c91e02ce5a685299"
+    DEFAULT_SERVERS = {}
     CHECKPOINTS = []
     LN_DNS_SEEDS = []
 
@@ -203,3 +227,7 @@ def set_testnet():
 def set_regtest():
     global net
     net = BitcoinRegtest
+
+def set_marsqnet():
+    global net
+    net = BitcoinMarsqnet

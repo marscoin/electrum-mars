@@ -1,0 +1,12 @@
+# Secret scanning configuration for gitleaks (https://github.com/gitleaks/gitleaks).
+
+title = "Electrum-Mars secret scanning"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Public deterministic PQ cryptography test vectors"
+paths = [
+  '''^electrum_mars/tests/data/''',
+]

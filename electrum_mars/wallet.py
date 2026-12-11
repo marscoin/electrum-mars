@@ -649,13 +649,50 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         except:
             return
 
+    def is_pq_active(self) -> bool:
+        """Whether P2WPQH (witness v2) consensus rules are active for the next block (WO-028)."""
+        next_height = self.adb.get_local_height() + 1
+        override = self.config.get('pq_activation_height')
+        if override is not None:
+            try:
+                h = int(override)
+            except (TypeError, ValueError):
+                return False
+            return h > 0 and next_height >= h
+        return constants.net.is_pq_active(next_height)
+
+    def get_pq_address_info(self, address: Optional[str]) -> Optional[dict]:
+        if not address:
+            return None
+        pq_map = self.db.get_dict('pq_addresses')
+        return pq_map.get(address)
+
+    def is_pq_address(self, address: Optional[str]) -> bool:
+        return self.get_pq_address_info(address) is not None
+
+    def get_pq_addresses(self, *, change: Optional[bool] = None) -> List[str]:
+        pq_map = self.db.get_dict('pq_addresses')
+        items = []
+        for addr, meta in pq_map.items():
+            is_chg = bool(meta.get('change', 0))
+            if change is not None and is_chg != change:
+                continue
+            items.append((1 if is_chg else 0, int(meta.get('index', 0)), addr))
+        items.sort()
+        return [addr for _, _, addr in items]
+
     def is_mine(self, address) -> bool:
         if not address: return False
+        if self.is_pq_address(address):
+            return True
         return bool(self.get_address_index(address))
 
     def is_change(self, address) -> bool:
         if not self.is_mine(address):
             return False
+        pq_info = self.get_pq_address_info(address)
+        if pq_info is not None:
+            return bool(pq_info.get('change', 0))
         return self.get_address_index(address)[0] == 1
 
     @abstractmethod
@@ -1580,6 +1617,31 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         # prevent side-effect with '!'
         outputs = copy.deepcopy(outputs)
 
+        # WO-028 Pre-activation safety guard: refuse creating any P2WPQH (witness v2)
+        # output or change address before H_pq activates on this chain.
+        from . import pq, pq_migration
+        from .i18n import _ as _tr
+        def _is_pq_out(out: PartialTxOutput) -> bool:
+            return (
+                (out.scriptpubkey is not None and pq.is_p2wpqh_script(out.scriptpubkey))
+                or pq.is_p2wpqh_address(out.address)
+            )
+        def _is_pq_in(inp: PartialTxInput) -> bool:
+            return (
+                inp.script_type == 'p2wpqh'
+                or (inp.scriptpubkey is not None and pq.is_p2wpqh_script(inp.scriptpubkey))
+                or pq.is_p2wpqh_address(inp.address)
+            )
+        explicit_change_list = (
+            list(change_addr) if isinstance(change_addr, (list, tuple))
+            else ([change_addr] if change_addr else [])
+        )
+        if not self.is_pq_active():
+            if any(_is_pq_out(o) for o in outputs) or any(pq.is_p2wpqh_address(a) for a in explicit_change_list):
+                raise UserFacingException(
+                    _tr("Cannot send to a post-quantum (witness v2) address before H_pq activates on this chain.")
+                )
+
         # check outputs
         i_max = []
         i_max_sum = 0
@@ -1632,14 +1694,53 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                 txo = []
                 old_change_addrs = []
             # change address. if empty, coin_chooser will set it
-            change_addrs = self.get_change_addresses_for_new_transaction(change_addr or old_change_addrs)
+            all_candidates_pq = all(_is_pq_in(c) for c in coins) or any(_is_pq_in(c) for c in txi)
+            if all_candidates_pq:
+                if explicit_change_list and any(not pq.is_p2wpqh_address(a) for a in explicit_change_list):
+                    raise UserFacingException(
+                        _tr("Transactions spending post-quantum inputs must send change to a post-quantum (mars1z...) address.")
+                    )
+                pq_chg = explicit_change_list or ([a] if (a := pq_migration.get_unused_pq_change_address(self)) else [])
+                if not pq_chg:
+                    raise UserFacingException(
+                        _tr("Transactions spending post-quantum inputs require a post-quantum change address. "
+                            "Generate a PQ change address first (getnewpqaddress) or run Quantum Migration.")
+                    )
+                change_addrs = pq_chg
+            else:
+                change_addrs = self.get_change_addresses_for_new_transaction(change_addr or old_change_addrs)
+            dust_lim = self.dust_threshold()
+            if change_addrs and all(pq.is_p2wpqh_address(a) for a in change_addrs):
+                dust_lim = max(dust_lim, pq.p2wpqh_economic_dust_sats(self.relayfee()))
             tx = coin_chooser.make_tx(
                 coins=coins,
                 inputs=txi,
                 outputs=list(outputs) + txo,
                 change_addrs=change_addrs,
                 fee_estimator_vb=fee_estimator,
-                dust_threshold=self.dust_threshold())
+                dust_threshold=dust_lim)
+            # Mandatory PQ change (WO-016 / WO-028): if coin_chooser selected any PQ input
+            # from a mixed pool and emitted a non-PQ change output, re-select with PQ change.
+            if any(_is_pq_in(i) for i in tx.inputs()):
+                tx_change_outs = [o for o in tx.outputs() if o not in outputs and o not in txo]
+                if any(not _is_pq_out(o) for o in tx_change_outs):
+                    if explicit_change_list and any(not pq.is_p2wpqh_address(a) for a in explicit_change_list):
+                        raise UserFacingException(
+                            _tr("Transactions spending post-quantum inputs must send change to a post-quantum (mars1z...) address.")
+                        )
+                    pq_chg_addr = pq_migration.get_unused_pq_change_address(self)
+                    if not pq_chg_addr:
+                        raise UserFacingException(
+                            _tr("Transactions spending post-quantum inputs require a post-quantum change address. "
+                                "Generate a PQ change address first (getnewpqaddress) or run Quantum Migration.")
+                        )
+                    tx = coin_chooser.make_tx(
+                        coins=coins,
+                        inputs=txi,
+                        outputs=list(outputs) + txo,
+                        change_addrs=[pq_chg_addr],
+                        fee_estimator_vb=fee_estimator,
+                        dust_threshold=max(self.dust_threshold(), pq.p2wpqh_economic_dust_sats(self.relayfee())))
         else:
             # "spend max" branch
             # note: This *will* spend inputs with negative effective value (if there are any).
@@ -2172,6 +2273,13 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                 self.lnworker.swap_manager.add_txin_info(txin)
             return
         # set script_type first, as later checks might rely on it:
+        pq_info = self.get_pq_address_info(address)
+        if pq_info is not None:
+            txin.script_type = 'p2wpqh'
+            txin.num_sig = 1
+            txin.pubkeys = [bfh(pq_info['pubkey'])]
+            txin.block_height = self.adb.get_tx_height(txin.prevout.txid.hex()).height
+            return
         txin.script_type = self.get_txin_type(address)
         txin.num_sig = self.m if isinstance(self, Multisig_Wallet) else 1
         if txin.redeem_script is None:
@@ -2201,6 +2309,10 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             #       just because keystore could sign, txin does not necessarily belong to wallet.
             #       Example: we have p2pkh-like addresses and txin is a multisig that involves our pubkey.
             if not self.is_mine(txin.address):
+                continue
+            if self.is_pq_address(txin.address):
+                if self.is_pq_active() and not self.is_watching_only():
+                    return True
                 continue
             for k in self.get_keystores():
                 if k.can_sign_txin(txin):
@@ -2238,6 +2350,8 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         txout.script_type = self.get_txin_type(address)
         txout.is_mine = True
         txout.is_change = self.is_change(address)
+        if self.is_pq_address(address):
+            return
         if isinstance(self, Multisig_Wallet):
             txout.num_sig = self.m
         self._add_txinout_derivation_info(txout, address, only_der_suffix=only_der_suffix)
@@ -2268,6 +2382,18 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         # and full derivation paths as hw keystores might want them
         tmp_tx = copy.deepcopy(tx)
         tmp_tx.add_info_from_wallet(self, include_xpubs=True)
+        # WO-028 Pre-activation signing guard: refuse signing P2WPQH inputs before H_pq activates.
+        from . import pq, pq_migration
+        has_pq_input = any(
+            inp.script_type == 'p2wpqh'
+            or pq.is_p2wpqh_address(inp.address)
+            or (inp.scriptpubkey is not None and pq.is_p2wpqh_script(inp.scriptpubkey))
+            for inp in tmp_tx.inputs()
+        )
+        if has_pq_input and not self.is_pq_active():
+            raise UserFacingException(
+                _("Post-quantum signing is disabled until witness v2 (H_pq) activates on this chain.")
+            )
         # sign. start with ready keystores.
         # note: ks.ready_to_sign() side-effect: we trigger pairings with potential hw devices.
         #       We only do this once, before the loop, however we could rescan after each iteration,
@@ -2278,6 +2404,8 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                     k.sign_transaction(tmp_tx, password)
             except UserCancelled:
                 continue
+        if has_pq_input:
+            pq_migration.sign_pq_inputs(self, tmp_tx, password)
         # remove sensitive info; then copy back details from temporary tx
         tmp_tx.remove_xpubs_and_bip32_paths()
         tx.combine_with_other_psbt(tmp_tx)
@@ -3166,6 +3294,7 @@ class Deterministic_Wallet(Abstract_Wallet):
         # addresses are ordered based on derivation
         out = self.get_receiving_addresses()
         out += self.get_change_addresses()
+        out += self.get_pq_addresses()
         return out
 
     def get_receiving_addresses(self, *, slice_start=None, slice_stop=None):
@@ -3187,6 +3316,12 @@ class Deterministic_Wallet(Abstract_Wallet):
 
     def check_address_for_corruption(self, addr):
         if addr and self.is_mine(addr):
+            pq_info = self.get_pq_address_info(addr)
+            if pq_info is not None:
+                from . import pq
+                if addr != pq.pubkey_to_p2wpqh(bfh(pq_info['pubkey'])):
+                    raise InternalAddressCorruption()
+                return
             if addr != self.derive_address(*self.get_address_index(addr)):
                 raise InternalAddressCorruption()
 
@@ -3351,6 +3486,8 @@ class Deterministic_Wallet(Abstract_Wallet):
         return self.get_master_public_key()
 
     def get_txin_type(self, address=None):
+        if address and self.is_pq_address(address):
+            return 'p2wpqh'
         return self.txin_type
 
 

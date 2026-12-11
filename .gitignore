@@ -57,3 +57,5 @@ contrib/osx/*.dylib
 venv
 electrum_mars/libsecp256k1.0.dylib
 electrum_mars/lib*.dylib
+electrum_mars/lib*.so
+electrum_mars/lib*.dll

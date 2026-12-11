@@ -1322,6 +1322,73 @@ class Commands:
             'onchain_amount': format_satoshis(onchain_amount_sat),
         }
 
+    @command('wp')
+    async def getnewpqaddress(self, change: bool = False, password=None, wallet: Abstract_Wallet = None):
+        """Derive and register the next fresh P2WPQH (mars1z.../mqt1z...) PQ HD v1 address (WO-028)."""
+        from . import pq_migration
+        return pq_migration.get_new_pq_address(wallet, password, for_change=bool(change))
+
+    @command('w')
+    async def getquantummigrationstatus(self, wallet: Abstract_Wallet = None):
+        """Return post-quantum migration status and exposed vs hashed legacy UTXO summary (WO-028)."""
+        from . import pq_migration
+        return pq_migration.get_quantum_migration_status(wallet)
+
+    @command('wp')
+    async def migratetopq(
+        self,
+        mode: str = 'exposed_first',
+        dry_run: bool = True,
+        feerate=None,
+        max_tx_weight: int = 400000,
+        broadcast: bool = False,
+        password=None,
+        wallet: Abstract_Wallet = None,
+    ):
+        """Plan or execute batched legacy-to-P2WPQH quantum migration sweeps (<= 400,000 WU, WO-028)."""
+        from . import pq_migration
+        rate_f = float(feerate) if feerate is not None else None
+        plan = pq_migration.plan_and_execute_pq_migration(
+            wallet,
+            password=password,
+            mode=mode,
+            dry_run=bool(dry_run),
+            feerate_sat_vb=rate_f,
+            max_tx_weight=int(max_tx_weight),
+        )
+        out = plan.to_dict()
+        if not dry_run and broadcast and self.network:
+            broadcast_txids = []
+            for batch in plan.batches:
+                if batch.tx is not None:
+                    await self.network.broadcast_transaction(batch.tx)
+                    broadcast_txids.append(batch.tx.txid())
+            out['broadcast_txids'] = broadcast_txids
+        elif not dry_run:
+            out['hex_transactions'] = [b.tx.serialize() for b in plan.batches if b.tx is not None]
+        return out
+
+    @command('wp')
+    async def buildrescuecommitment(
+        self,
+        aid: str,
+        sdp: str,
+        root: str,
+        burn_sats: int = 1000000,
+        password=None,
+        wallet: Abstract_Wallet = None,
+    ):
+        """Build and sign a canonical 103-byte MRC v1 Emergency Rescue commitment tx (WO-015 / WO-028)."""
+        from . import pq_migration
+        tx = pq_migration.build_rescue_commitment_tx(
+            wallet, aid, sdp, root, burn_sats=int(burn_sats), password=password,
+        )
+        return {
+            'txid': tx.txid(),
+            'complete': tx.is_complete(),
+            'hex': tx.serialize(),
+        }
+
 
 def eval_bool(x: str) -> bool:
     if x == 'false': return False
@@ -1401,6 +1468,11 @@ command_options = {
     'connection_string':      (None, "Lightning network node ID or network address"),
     'new_fee_rate': (None, "The Updated/Increased Transaction fee rate (in sat/byte)"),
     'strategies': (None, "Select RBF any one or multiple RBF strategies in any order, separated by ','; Options : 'CoinChooser','DecreaseChange','DecreasePayment' "),
+    'mode': (None, "PQ migration mode: 'exposed_first', 'all', or 'hashed_only'"),
+    'dry_run': (None, "Preview migration plan without signing or broadcasting (true/false)"),
+    'max_tx_weight': (None, "Maximum weight per migration batch transaction in weight units (<= 400000)"),
+    'broadcast': (None, "Broadcast signed migration transactions immediately (true/false)"),
+    'burn_sats': (None, "MRC v1 commitment burn amount in satoshis (>= 1000000)"),
 }
 
 
@@ -1427,6 +1499,10 @@ arg_types = {
     'fee_level': json_loads,
     'encrypt_file': eval_bool,
     'rbf': eval_bool,
+    'dry_run': eval_bool,
+    'broadcast': eval_bool,
+    'max_tx_weight': int,
+    'burn_sats': int,
     'timeout': float,
 }
 
