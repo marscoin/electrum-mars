@@ -620,22 +620,29 @@ def build_rescue_commitment_tx(
     wallet,
     aid_hex: str,
     sdp_hex: str,
+    root_hex: str,
     *,
     burn_sats: int = pq.RESCUE_COMMIT_BURN,
     password: Optional[str] = None,
     sign: bool = True,
     change_addr: Optional[str] = None,
 ) -> PartialTransaction:
-    """Build (and optionally sign) a canonical MRC v1 commitment tx burning >= 0.01 MARS."""
-    if len(aid_hex) != 64 or len(sdp_hex) != 64:
-        raise UserFacingException(_("aid and sdp must each be 64-character hex strings"))
+    """Build (and optionally sign) a canonical 103-byte MRC v1 commitment tx burning >= 0.01 MARS."""
+    if len(aid_hex) != 64 or len(sdp_hex) != 64 or len(root_hex) != 64:
+        raise UserFacingException(_("aid, sdp, and root must each be 64-character hex strings"))
     aid = bytes.fromhex(aid_hex)
     sdp = bytes.fromhex(sdp_hex)
+    root = bytes.fromhex(root_hex)
+    max_burn = max(1_000_000_000, pq.RESCUE_COMMIT_BURN * 1000)  # 10 MARS safety cap
     if burn_sats < pq.RESCUE_COMMIT_BURN:
         raise UserFacingException(
             f"burn_sats ({burn_sats}) is below minimum COMMIT_BURN ({pq.RESCUE_COMMIT_BURN})"
         )
-    mrc_script = pq.build_rescue_commitment_script(aid, sdp)
+    if burn_sats > max_burn:
+        raise UserFacingException(
+            f"burn_sats ({burn_sats}) exceeds safety cap ({max_burn} sats)"
+        )
+    mrc_script = pq.build_rescue_commitment_script(aid, sdp, root)
     outputs = [PartialTxOutput(scriptpubkey=mrc_script, value=burn_sats)]
     coins = wallet.get_spendable_coins(None)
     tx = wallet.make_unsigned_transaction(coins=coins, outputs=outputs, change_addr=change_addr)

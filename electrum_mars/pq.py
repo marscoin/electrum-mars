@@ -427,10 +427,10 @@ def compute_rescue_sdp(secret_type: int, secret: bytes, reveal_set_root: bytes) 
     return tagged_hash(RESCUE_SDP_TAG, bytes([secret_type]) + secret + reveal_set_root)
 
 
-def build_rescue_commitment_script(aid: bytes, sdp: bytes) -> bytes:
-    """Canonical 70-byte MRC v1 OP_RETURN script: OP_RETURN OP_PUSHBYTES_68 ("MRC\\x01" || AID || SDP)."""
-    if len(aid) != 32 or len(sdp) != 32:
-        raise ValueError("AID and SDP must each be 32 bytes")
-    payload = RESCUE_COMMIT_MAGIC + aid + sdp
-    assert len(payload) == 68
-    return bytes([0x6a, 68]) + payload
+def build_rescue_commitment_script(aid: bytes, sdp: bytes, root: bytes) -> bytes:
+    """Canonical 103-byte MRC v1 OP_RETURN script: OP_RETURN OP_PUSHDATA1 0x64 ("MRC\\x01" || AID || SDP || R)."""
+    if len(aid) != 32 or len(sdp) != 32 or len(root) != 32:
+        raise ValueError("AID, SDP, and reveal_set_root must each be 32 bytes")
+    payload = RESCUE_COMMIT_MAGIC + aid + sdp + root
+    assert len(payload) == 100
+    return bytes([0x6a, 0x4c, 100]) + payload

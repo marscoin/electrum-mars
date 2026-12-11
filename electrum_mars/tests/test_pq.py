@@ -477,19 +477,23 @@ class TestPQWalletGuardsAndMigration(ElectrumTestCase):
             self.assertLessEqual(b.estimated_weight, 2500)
 
     def test_rescue_commitment_helper(self):
+        root = b"\x22" * 32
         aid = pq.compute_rescue_aid(pq.RESCUE_SECRET_KEY, b"\x02" + b"\x11" * 32)
-        sdp = pq.compute_rescue_sdp(pq.RESCUE_SECRET_KEY, b"\x02" + b"\x11" * 32, b"\x22" * 32)
-        spk = pq.build_rescue_commitment_script(aid, sdp)
-        self.assertEqual(len(spk), 70)
-        self.assertEqual(spk[:6], b"\x6a\x44MRC\x01")
-        self.assertEqual(spk[6:38], aid)
-        self.assertEqual(spk[38:70], sdp)
+        sdp = pq.compute_rescue_sdp(pq.RESCUE_SECRET_KEY, b"\x02" + b"\x11" * 32, root)
+        spk = pq.build_rescue_commitment_script(aid, sdp, root)
+        self.assertEqual(len(spk), 103)
+        self.assertEqual(spk[:7], b"\x6a\x4c\x64MRC\x01")
+        self.assertEqual(spk[7:39], aid)
+        self.assertEqual(spk[39:71], sdp)
+        self.assertEqual(spk[71:103], root)
 
         w = self._make_bip39_wallet(pq_activation_height=1)
         self._add_funding_tx(w, [PartialTxOutput.from_address_and_value(w.get_receiving_addresses()[0], 500_000_000)])
         with self.assertRaises(UserFacingException):
-            pq_migration.build_rescue_commitment_tx(w, aid.hex(), sdp.hex(), burn_sats=999_999)
-        tx = pq_migration.build_rescue_commitment_tx(w, aid.hex(), sdp.hex(), password=None)
+            pq_migration.build_rescue_commitment_tx(w, aid.hex(), sdp.hex(), root.hex(), burn_sats=999_999)
+        with self.assertRaises(UserFacingException):
+            pq_migration.build_rescue_commitment_tx(w, aid.hex(), sdp.hex(), root.hex(), burn_sats=5_000_000_000)
+        tx = pq_migration.build_rescue_commitment_tx(w, aid.hex(), sdp.hex(), root.hex(), password=None)
         self.assertTrue(tx.is_complete())
         self.assertTrue(any(o.scriptpubkey == spk and o.value == pq.RESCUE_COMMIT_BURN for o in tx.outputs()))
 

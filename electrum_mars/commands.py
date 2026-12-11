@@ -1373,14 +1373,15 @@ class Commands:
         self,
         aid: str,
         sdp: str,
+        root: str,
         burn_sats: int = 1000000,
         password=None,
         wallet: Abstract_Wallet = None,
     ):
-        """Build and sign a canonical MRC v1 Emergency Rescue commitment tx (WO-015 / WO-028)."""
+        """Build and sign a canonical 103-byte MRC v1 Emergency Rescue commitment tx (WO-015 / WO-028)."""
         from . import pq_migration
         tx = pq_migration.build_rescue_commitment_tx(
-            wallet, aid, sdp, burn_sats=int(burn_sats), password=password,
+            wallet, aid, sdp, root, burn_sats=int(burn_sats), password=password,
         )
         return {
             'txid': tx.txid(),
