@@ -357,6 +357,38 @@ class TestPQWalletGuardsAndMigration(ElectrumTestCase):
         with self.assertRaises(UserFacingException):
             w.sign_transaction(ptx, password=None)
 
+        # Audit M2 guard: refuses signing a legacy-input tx paying to a mars1z... output pre-activation!
+        leg_coin = w.get_utxos()[0]
+        ptx_out_pq = PartialTransaction.from_io(
+            [leg_coin],
+            [PartialTxOutput.from_address_and_value(sample_pq, 499_900_000)],
+        )
+        with self.assertRaises(UserFacingException):
+            w.sign_transaction(ptx_out_pq, password=None)
+
+        # Pre-H_r guard: refuses building an MRC v1 rescue commitment before activation!
+        with self.assertRaises(UserFacingException):
+            pq_migration.build_rescue_commitment_tx(w, "11" * 32, "22" * 32, "33" * 32, password=None)
+
+    def test_locked_mainnet_height_and_marsqnet_genesis(self):
+        self.assertEqual(constants.BitcoinMainnet.PQ_ACTIVATION_HEIGHT, 3_642_000)
+        self.assertEqual(constants.BitcoinMainnet.RESCUE_ACTIVATION_HEIGHT, 3_642_000)
+        self.assertEqual(constants.BitcoinMainnet.PQ_REORG_MARGIN, 6)
+        self.assertEqual(
+            constants.BitcoinMarsqnet.GENESIS,
+            "61174bcc4b3b9face187ef053b97aad26a07ab227a6647cc6ef38f21d0249a08",
+        )
+        self.assertEqual(constants.BitcoinMarsqnet.SEGWIT_HRP, "mqt")
+        self.assertEqual(constants.BitcoinMarsqnet.PQ_ACTIVATION_HEIGHT, 1)
+        self.assertEqual(constants.BitcoinMarsqnet.RESCUE_ACTIVATION_HEIGHT, 1)
+
+        # Consensus activation vs wallet +6-block reorg safety margin on mainnet
+        self.assertFalse(constants.BitcoinMainnet.is_pq_active(3_641_999))
+        self.assertTrue(constants.BitcoinMainnet.is_pq_active(3_642_000))
+        self.assertFalse(constants.BitcoinMainnet.is_pq_wallet_safe(3_641_999))
+        self.assertFalse(constants.BitcoinMainnet.is_pq_wallet_safe(3_642_004))
+        self.assertTrue(constants.BitcoinMainnet.is_pq_wallet_safe(3_642_005))
+
     def test_mandatory_pq_change_and_pq_spend(self):
         w = self._make_bip39_wallet(pq_activation_height=1)
         self.assertTrue(w.is_pq_active())

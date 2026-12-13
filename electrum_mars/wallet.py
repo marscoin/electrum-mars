@@ -650,8 +650,9 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             return
 
     def is_pq_active(self) -> bool:
-        """Whether P2WPQH (witness v2) consensus rules are active for the next block (WO-028)."""
-        next_height = self.adb.get_local_height() + 1
+        """Whether P2WPQH (witness v2) wallet ops are active & past the reorg margin (WO-028)."""
+        tip_height = self.adb.get_local_height()
+        next_height = tip_height + 1
         override = self.config.get('pq_activation_height')
         if override is not None:
             try:
@@ -659,7 +660,22 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             except (TypeError, ValueError):
                 return False
             return h > 0 and next_height >= h
-        return constants.net.is_pq_active(next_height)
+        return constants.net.is_pq_wallet_safe(tip_height)
+
+    def is_rescue_active(self) -> bool:
+        """Whether Emergency Rescue MRC v1 commitment indexing (H_r) is active."""
+        tip_height = self.adb.get_local_height()
+        next_height = tip_height + 1
+        override = self.config.get('rescue_activation_height')
+        if override is None:
+            override = self.config.get('pq_activation_height')
+        if override is not None:
+            try:
+                h = int(override)
+            except (TypeError, ValueError):
+                return False
+            return h > 0 and next_height >= h
+        return constants.net.is_rescue_active(next_height) and constants.net.is_pq_wallet_safe(tip_height)
 
     def get_pq_address_info(self, address: Optional[str]) -> Optional[dict]:
         if not address:
@@ -2382,7 +2398,8 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         # and full derivation paths as hw keystores might want them
         tmp_tx = copy.deepcopy(tx)
         tmp_tx.add_info_from_wallet(self, include_xpubs=True)
-        # WO-028 Pre-activation signing guard: refuse signing P2WPQH inputs before H_pq activates.
+        # WO-028 Pre-activation signing guard: refuse signing P2WPQH inputs OR
+        # outputs (witness v2 is anyone-can-spend prior to H_pq).
         from . import pq, pq_migration
         has_pq_input = any(
             inp.script_type == 'p2wpqh'
@@ -2390,7 +2407,12 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             or (inp.scriptpubkey is not None and pq.is_p2wpqh_script(inp.scriptpubkey))
             for inp in tmp_tx.inputs()
         )
-        if has_pq_input and not self.is_pq_active():
+        has_pq_output = any(
+            pq.is_p2wpqh_address(out.address)
+            or (out.scriptpubkey is not None and pq.is_p2wpqh_script(out.scriptpubkey))
+            for out in tmp_tx.outputs()
+        )
+        if (has_pq_input or has_pq_output) and not self.is_pq_active():
             raise UserFacingException(
                 _("Post-quantum signing is disabled until witness v2 (H_pq) activates on this chain.")
             )

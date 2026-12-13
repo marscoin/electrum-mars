@@ -1389,6 +1389,16 @@ class Commands:
             'hex': tx.serialize(),
         }
 
+    @command('n')
+    async def getdeploymentinfo(self):
+        """Query soft-fork / PQ / Emergency Rescue deployment heights from ElectrumX."""
+        return await self.network.get_deployment_info()
+
+    @command('n')
+    async def getrescuecommitment(self, aid: str):
+        """Query Emergency Rescue commitment index state for a 32-byte AID via ElectrumX."""
+        return await self.network.get_rescue_commitment(aid)
+
 
 def eval_bool(x: str) -> bool:
     if x == 'false': return False

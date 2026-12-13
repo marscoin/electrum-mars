@@ -7,6 +7,7 @@ from typing import Optional
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -95,11 +96,14 @@ class QuantumMigrationDialog(QDialog):
         btn_row = QHBoxLayout()
         self.refresh_btn = QPushButton(_("Refresh"))
         self.refresh_btn.clicked.connect(self.refresh_preview)
+        self.new_pq_addr_btn = QPushButton(_("New PQ Receive Address"))
+        self.new_pq_addr_btn.clicked.connect(self._create_new_pq_address)
         self.migrate_btn = QPushButton(_("Migrate to Quantum-Safe"))
         self.migrate_btn.clicked.connect(self._execute_migration)
         close_btn = QPushButton(_("Close"))
         close_btn.clicked.connect(self.reject)
         btn_row.addWidget(self.refresh_btn)
+        btn_row.addWidget(self.new_pq_addr_btn)
         btn_row.addStretch(1)
         btn_row.addWidget(self.migrate_btn)
         btn_row.addWidget(close_btn)
@@ -140,10 +144,21 @@ class QuantumMigrationDialog(QDialog):
         self._last_plan = None
 
         if not status["migration_enabled"]:
-            self.phase_label.setText(
-                _("<b>Waiting for H_pq activation:</b> Post-quantum (mars1z...) addresses are disabled until witness v2 activates on this chain.")
-            )
+            h_pq = status.get("pq_activation_height") or 0
+            rem = status.get("blocks_until_pq_activation")
+            cur = status.get("current_height") or 0
+            if h_pq > 0 and rem is not None:
+                self.phase_label.setText(
+                    _("<b>Waiting for H_pq activation (block {h:,}):</b> Currently at block {cur:,} "
+                      "({rem:,} block(s) remaining including safety margin). Post-quantum (mars1z...) "
+                      "addresses unlock automatically once activated.").format(h=h_pq, cur=cur, rem=rem)
+                )
+            else:
+                self.phase_label.setText(
+                    _("<b>Waiting for H_pq activation:</b> Post-quantum (mars1z...) addresses are disabled until witness v2 activates on this chain.")
+                )
             self.summary_label.setText("")
+            self.new_pq_addr_btn.setEnabled(False)
             self.migrate_btn.setEnabled(False)
             return
 
@@ -152,8 +167,11 @@ class QuantumMigrationDialog(QDialog):
                 _("<b>SLH-DSA library missing:</b> Build libslhdsa with contrib/make_libslhdsa.sh to enable PQ migration.")
             )
             self.summary_label.setText("")
+            self.new_pq_addr_btn.setEnabled(False)
             self.migrate_btn.setEnabled(False)
             return
+
+        self.new_pq_addr_btn.setEnabled(True)
 
         if status["phase"] == "migrated":
             self.phase_label.setText(
@@ -200,6 +218,33 @@ class QuantumMigrationDialog(QDialog):
             )
         )
         self.migrate_btn.setEnabled(len(plan.batches) > 0)
+
+    def _create_new_pq_address(self) -> None:
+        password = None
+        if self.wallet.has_password():
+            password = self.main_window.password_dialog(
+                _("Enter your wallet password to derive a fresh P2WPQH (mars1z...) receive address:")
+            )
+            if password is None:
+                return
+        try:
+            info = pq_migration.get_new_pq_address(self.wallet, password=password, for_change=False)
+        except Exception as e:
+            QMessageBox.warning(self, _("PQ Address Error"), str(e))
+            return
+        addr = str(info["address"])
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(addr)
+        QMessageBox.information(
+            self,
+            _("New Quantum-Safe Address"),
+            _("Derived fresh P2WPQH receive address (copied to clipboard):\n\n{addr}\n\nPath: {path}").format(
+                addr=addr,
+                path=info["path"],
+            ),
+        )
+        self.refresh_preview()
 
     def _execute_migration(self) -> None:
         if not self._last_plan or not self._last_plan.batches:

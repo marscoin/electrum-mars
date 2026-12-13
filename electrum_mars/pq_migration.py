@@ -412,10 +412,27 @@ def get_quantum_migration_status(wallet, *, net=None) -> dict:
         phase = "active"
 
     min_rate_sat_kb = wallet.relayfee()
+    cur_height = wallet.adb.get_local_height()
+    override = wallet.config.get("pq_activation_height")
+    if override is not None:
+        try:
+            pq_height = int(override)
+        except (TypeError, ValueError):
+            pq_height = 0
+        reorg_margin = 0
+    else:
+        pq_height = constants.net.PQ_ACTIVATION_HEIGHT
+        reorg_margin = constants.net.PQ_REORG_MARGIN
+    safe_target = (pq_height + reorg_margin) if pq_height > 0 else 0
+    blocks_until = max(0, safe_target - (cur_height + 1)) if safe_target > 0 else None
     return {
         "migration_enabled": pq_active,
         "slhdsa_available": pq_slhdsa.is_available(),
         "phase": phase,
+        "current_height": cur_height,
+        "pq_activation_height": pq_height,
+        "pq_reorg_margin": reorg_margin,
+        "blocks_until_pq_activation": blocks_until,
         "exposure_is_lower_bound": True,
         "pq_balance_sats": pq_sats,
         "pq_utxo_count": pq_cnt,
@@ -628,6 +645,10 @@ def build_rescue_commitment_tx(
     change_addr: Optional[str] = None,
 ) -> PartialTransaction:
     """Build (and optionally sign) a canonical 103-byte MRC v1 commitment tx burning >= 0.01 MARS."""
+    if not wallet.is_rescue_active():
+        raise UserFacingException(
+            _("Emergency Rescue commitments are disabled until H_r activates on this chain.")
+        )
     if len(aid_hex) != 64 or len(sdp_hex) != 64 or len(root_hex) != 64:
         raise UserFacingException(_("aid, sdp, and root must each be 64-character hex strings"))
     aid = bytes.fromhex(aid_hex)
