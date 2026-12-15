@@ -355,6 +355,7 @@ DUST_LIMIT_P2SH = 540
 DUST_LIMIT_UNKNOWN_SEGWIT = 354
 DUST_LIMIT_P2WSH = 330
 DUST_LIMIT_P2WPKH = 294
+DUST_LIMIT_P2WPQH = 354
 
 
 def dust_threshold(network: 'Network' = None) -> int:
@@ -432,6 +433,9 @@ def pubkey_to_address(txin_type: str, pubkey: str, *, net=None) -> str:
     elif txin_type == 'p2wpkh-p2sh':
         scriptSig = p2wpkh_nested_script(pubkey)
         return hash160_to_p2sh(hash_160(bfh(scriptSig)), net=net)
+    elif txin_type == 'p2wpqh':
+        from . import pq
+        return pq.pubkey_to_p2wpqh(bfh(pubkey), net=net)
     else:
         raise NotImplementedError(txin_type)
 
@@ -486,6 +490,7 @@ class OnchainOutputType(Enum):
     WITVER0_P2WPKH = enum.auto()
     WITVER0_P2WSH = enum.auto()
     WITVER1_P2TR = enum.auto()
+    WITVER2_P2WPQH = enum.auto()
 
 
 def address_to_payload(addr: str, *, net=None) -> Tuple[OnchainOutputType, bytes]:
@@ -507,6 +512,11 @@ def address_to_payload(addr: str, *, net=None) -> Tuple[OnchainOutputType, bytes
                 return OnchainOutputType.WITVER1_P2TR, bytes(witprog)
             else:
                 raise BitcoinException(f"unexpected length for segwit witver=1 witprog: len={len(witprog)}")
+        elif witver == 2:
+            if len(witprog) == 32:
+                return OnchainOutputType.WITVER2_P2WPQH, bytes(witprog)
+            else:
+                raise BitcoinException(f"unexpected length for segwit witver=2 witprog: len={len(witprog)}")
         else:
             raise BitcoinException(f"not implemented handling for witver={witver}")
     addrtype, hash_160_ = b58_address_to_hash160(addr)
@@ -654,7 +664,7 @@ WIF_SCRIPT_TYPES_INV = inv_dict(WIF_SCRIPT_TYPES)
 
 
 def is_segwit_script_type(txin_type: str) -> bool:
-    return txin_type in ('p2wpkh', 'p2wpkh-p2sh', 'p2wsh', 'p2wsh-p2sh')
+    return txin_type in ('p2wpkh', 'p2wpkh-p2sh', 'p2wsh', 'p2wsh-p2sh', 'p2wpqh')
 
 
 def serialize_privkey(secret: bytes, compressed: bool, txin_type: str, *,

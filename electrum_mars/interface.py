@@ -994,6 +994,20 @@ class Interface(Logger):
             raise RequestCorrupted(f"received tx does not match expected txid {tx_hash} (got {tx.txid()})")
         return raw
 
+    async def get_deployment_info(self) -> dict:
+        res = await self.session.send_request('blockchain.deployment.info', [])
+        if not isinstance(res, dict):
+            raise RequestCorrupted(f"unexpected deployment info payload: {res!r}")
+        return res
+
+    async def get_rescue_commitment(self, aid_hex: str) -> dict:
+        if not is_hash256_str(aid_hex):
+            raise Exception(f"{repr(aid_hex)} is not a 32-byte hex AID")
+        res = await self.session.send_request('blockchain.rescue.get_commitment', [aid_hex.lower()])
+        if not isinstance(res, dict):
+            raise RequestCorrupted(f"unexpected rescue commitment payload: {res!r}")
+        return res
+
     async def get_history_for_scripthash(self, sh: str) -> List[dict]:
         if not is_hash256_str(sh):
             raise Exception(f"{repr(sh)} is not a scripthash")

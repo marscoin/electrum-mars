@@ -1130,6 +1130,16 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
 
     @best_effort_reliable
     @catch_server_exceptions
+    async def get_deployment_info(self) -> dict:
+        return await self.interface.get_deployment_info()
+
+    @best_effort_reliable
+    @catch_server_exceptions
+    async def get_rescue_commitment(self, aid_hex: str) -> dict:
+        return await self.interface.get_rescue_commitment(aid_hex)
+
+    @best_effort_reliable
+    @catch_server_exceptions
     async def get_history_for_scripthash(self, sh: str) -> List[dict]:
         return await self.interface.get_history_for_scripthash(sh)
 

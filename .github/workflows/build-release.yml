@@ -52,12 +52,13 @@ jobs:
           python3 -m pip install PyQt5 scrypt cryptography pyaes aiohttp aiohttp-socks \
             'aiorpcx>=0.22,<0.26' dnspython 'protobuf>=3.12,<4' certifi qrcode attrs bitstring qdarkstyle
 
-      - name: Copy system libraries
+      - name: Copy system libraries and build libslhdsa
         run: |
           cp /usr/lib/x86_64-linux-gnu/libsecp256k1.so.0 electrum_mars/libsecp256k1.so.0 || \
             cp /usr/lib/x86_64-linux-gnu/libsecp256k1.so electrum_mars/libsecp256k1.so.0 || true
           cp /usr/lib/x86_64-linux-gnu/libzbar.so.0 electrum_mars/ || true
           cp /usr/lib/x86_64-linux-gnu/libusb-1.0.so.0 electrum_mars/ || true
+          bash contrib/make_libslhdsa.sh
 
       - name: Create locale directory
         run: mkdir -p electrum_mars/locale
@@ -74,8 +75,12 @@ jobs:
             --add-data "electrum_mars/gui/icons:electrum_mars/gui/icons" \
             --add-data "electrum_mars/lnwire:electrum_mars/lnwire" \
             --add-binary "electrum_mars/libsecp256k1.so.0:." \
+            --add-binary "electrum_mars/libslhdsa.so:electrum_mars" \
             --hidden-import electrum_mars \
             --hidden-import _scrypt \
+            --hidden-import electrum_mars.pq \
+            --hidden-import electrum_mars.pq_slhdsa \
+            --hidden-import electrum_mars.pq_migration \
             --hidden-import electrum_mars.atomic_swap_htlc \
             --hidden-import electrum_mars.btc_monitor \
             --hidden-import electrum_mars.plugins.jade.jade \
@@ -187,6 +192,11 @@ jobs:
         run: mkdir -p electrum_mars/locale
         shell: bash
 
+      - name: Build libslhdsa (Windows DLL)
+        shell: bash
+        run: |
+          bash contrib/make_libslhdsa.sh
+
       - name: Build Windows binary
         run: |
           $env:ELECTRUM_VERSION = "${{ env.ELECTRUM_VERSION }}"
@@ -200,8 +210,12 @@ jobs:
             --add-data "electrum_mars/lnwire;electrum_mars/lnwire" `
             --icon electrum_mars/gui/icons/marscoin.ico `
             --add-binary "electrum_mars/libsecp256k1-0.dll;electrum_mars" `
+            --add-binary "electrum_mars/libslhdsa.dll;electrum_mars" `
             --hidden-import electrum_mars `
             --hidden-import _scrypt `
+            --hidden-import electrum_mars.pq `
+            --hidden-import electrum_mars.pq_slhdsa `
+            --hidden-import electrum_mars.pq_migration `
             --hidden-import electrum_mars.atomic_swap_htlc `
             --hidden-import electrum_mars.btc_monitor `
             --hidden-import electrum_mars.plugins.jade.jade `
@@ -294,6 +308,7 @@ jobs:
         run: |
           export PATH="$(brew --prefix gettext)/bin:$PATH"
           contrib/make_libsecp256k1.sh
+          bash contrib/make_libslhdsa.sh
           # zbar needs the system's iconv on macOS.
           LIBS="-liconv" contrib/make_zbar.sh
           # Keep the install inside the checkout, never /usr/local.
@@ -301,11 +316,11 @@ jobs:
           ls -l electrum_mars/*.dylib
           # The wallet looks for these names.
           cd electrum_mars
-          for want in libsecp256k1.0.dylib libzbar.0.dylib libusb-1.0.dylib; do
+          for want in libsecp256k1.0.dylib libslhdsa.dylib libzbar.0.dylib libusb-1.0.dylib; do
             stem="${want%%.*}"
             [ -f "$want" ] || cp -v "$(ls ${stem}*.dylib | head -1)" "$want"
           done
-          for f in libsecp256k1.0.dylib libzbar.0.dylib libusb-1.0.dylib; do
+          for f in libsecp256k1.0.dylib libslhdsa.dylib libzbar.0.dylib libusb-1.0.dylib; do
             echo "$f minos: $(otool -l "$f" | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit}')"
           done
 

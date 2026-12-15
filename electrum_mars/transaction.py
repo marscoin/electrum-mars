@@ -464,6 +464,7 @@ SCRIPTPUBKEY_TEMPLATE_P2SH = [opcodes.OP_HASH160, OPPushDataGeneric(lambda x: x 
 SCRIPTPUBKEY_TEMPLATE_WITNESS_V0 = [opcodes.OP_0, OPPushDataGeneric(lambda x: x in (20, 32))]
 SCRIPTPUBKEY_TEMPLATE_P2WPKH = [opcodes.OP_0, OPPushDataGeneric(lambda x: x == 20)]
 SCRIPTPUBKEY_TEMPLATE_P2WSH = [opcodes.OP_0, OPPushDataGeneric(lambda x: x == 32)]
+SCRIPTPUBKEY_TEMPLATE_P2WPQH = [opcodes.OP_2, OPPushDataGeneric(lambda x: x == 32)]
 SCRIPTPUBKEY_TEMPLATE_ANYSEGWIT = [OP_ANYSEGWIT_VERSION, OPPushDataGeneric(lambda x: x in list(range(2, 40 + 1)))]
 
 
@@ -530,6 +531,8 @@ def get_script_type_from_output_script(_bytes: bytes) -> Optional[str]:
         return 'p2wpkh'
     if match_script_against_template(decoded, SCRIPTPUBKEY_TEMPLATE_P2WSH):
         return 'p2wsh'
+    if match_script_against_template(decoded, SCRIPTPUBKEY_TEMPLATE_P2WPQH):
+        return 'p2wpqh'
     return None
 
 def get_address_from_output_script(_bytes: bytes, *, net=None) -> Optional[str]:
@@ -733,6 +736,23 @@ class Transaction:
             return '00' * txin.witness_sizehint
         if _type in ('address', 'unknown') and estimate_size:
             _type = cls.guess_txintype_from_address(txin.address)
+        if _type == 'p2wpqh':
+            from . import pq
+            if estimate_size:
+                # Worst-case 3-item P2WPQH witness: 7858B sig_payload + 1B param_id + 32B pubkey = 7897B
+                return construct_witness([
+                    "00" * pq.P2WPQH_SIG_PAYLOAD_EXPLICIT_LEN,
+                    bytes([pq.PARAM_SET_SLH_DSA_SHA2_128S]),
+                    "00" * 32,
+                ])
+            pubkeys, sig_list = cls.get_siglist(txin, estimate_size=False)
+            if not pubkeys or not sig_list or not sig_list[0]:
+                raise UnknownTxinType('p2wpqh input is missing pubkey or signature')
+            return construct_witness([
+                sig_list[0],
+                bytes([pq.PARAM_SET_SLH_DSA_SHA2_128S]),
+                pubkeys[0],
+            ])
         pubkeys, sig_list = cls.get_siglist(txin, estimate_size=estimate_size)
         if _type in ['p2wpkh', 'p2wpkh-p2sh']:
             return construct_witness([sig_list[0], pubkeys[0]])
@@ -747,17 +767,16 @@ class Transaction:
     def guess_txintype_from_address(cls, addr: Optional[str]) -> str:
         # It's not possible to tell the script type in general
         # just from an address.
-        # - "1" addresses are of course p2pkh
+        # - "1" / "M" addresses are of course p2pkh
         # - "3" addresses are p2sh but we don't know the redeem script..
-        # - "bc1" addresses (if they are 42-long) are p2wpkh
-        # - "bc1" addresses that are 62-long are p2wsh but we don't know the script..
-        # If we don't know the script, we _guess_ it is pubkeyhash.
-        # As this method is used e.g. for tx size estimation,
-        # the estimation will not be precise.
+        # - witness v0 addresses (42-long) are p2wpkh
+        # - witness v2 32-byte addresses (mars1z... / mqt1z...) are p2wpqh (~8,061 WU/input)
         if addr is None:
             return 'p2wpkh'
         witver, witprog = segwit_addr.decode_segwit_address(constants.net.SEGWIT_HRP, addr)
         if witprog is not None:
+            if witver == 2 and len(witprog) == 32:
+                return 'p2wpqh'
             return 'p2wpkh'
         addrtype, hash_160_ = b58_address_to_hash160(addr)
         if addrtype == constants.net.ADDRTYPE_P2PKH:
@@ -1450,7 +1469,7 @@ class PartialTxInput(TxInput, PSBTSection):
                 inner_type = get_script_type_from_output_script(self.witness_script)
             if inner_type is not None:
                 type = inner_type + '-' + type
-            if type in ('p2pkh', 'p2wpkh-p2sh', 'p2wpkh'):
+            if type in ('p2pkh', 'p2wpkh-p2sh', 'p2wpkh', 'p2wpqh'):
                 self.script_type = type
         return
 
@@ -1468,7 +1487,7 @@ class PartialTxInput(TxInput, PSBTSection):
         #       that are related to the wallet.
         #       The 'fix' would be adding extra logic that matches on templates,
         #       and figures out the script_type from available fields.
-        if self.script_type in ('p2pk', 'p2pkh', 'p2wpkh', 'p2wpkh-p2sh'):
+        if self.script_type in ('p2pk', 'p2pkh', 'p2wpkh', 'p2wpkh-p2sh', 'p2wpqh'):
             return s >= 1
         if self.script_type in ('p2sh', 'p2wsh', 'p2wsh-p2sh'):
             return s >= self.num_sig
@@ -1966,9 +1985,71 @@ class PartialTransaction(Transaction):
         _logger.debug(f"is_complete {self.is_complete()}")
         self.invalidate_ser_cache()
 
+    def p2wpqh_sighash(
+        self,
+        txin_index: int,
+        pubkey: bytes,
+        *,
+        param_set_id: int = 0x01,
+        hash_type: Optional[int] = None,
+    ) -> bytes:
+        """Compute 32-byte SignatureHashPQ for input `txin_index` (WO-028).
+
+        Requires spent output amounts and scriptPubKeys for EVERY input unless
+        ANYONECANPAY is set; fails closed with MissingTxInputAmount otherwise.
+        """
+        from . import pq
+        inputs = self.inputs()
+        outputs = self.outputs()
+        txin = inputs[txin_index]
+        ht = hash_type if hash_type is not None else (
+            txin.sighash if txin.sighash is not None else pq.PQ_SIGHASH_DEFAULT
+        )
+        vin_tuples = []
+        spent_tuples = []
+        for idx, inp in enumerate(inputs):
+            vin_tuples.append((inp.prevout.txid[::-1], inp.prevout.out_idx, inp.nsequence))
+            amt = inp.value_sats()
+            spk = inp.scriptpubkey
+            if amt is None or spk is None:
+                if not (ht & pq.PQ_SIGHASH_ANYONECANPAY) or idx == txin_index:
+                    raise MissingTxInputAmount(
+                        f"P2WPQH sighash requires spent output amount and scriptPubKey for input {idx}"
+                    )
+                amt = 0
+                spk = b""
+            spent_tuples.append((amt, spk))
+        vout_tuples = [(o.value, o.scriptpubkey) for o in outputs]
+        digest = pq.compute_p2wpqh_sighash(
+            version=self.version,
+            locktime=self.locktime,
+            vin=vin_tuples,
+            vout=vout_tuples,
+            spent_outputs=spent_tuples,
+            in_pos=txin_index,
+            hash_type=ht,
+            param_set_id=param_set_id,
+            pubkey=pubkey,
+        )
+        if digest is None:
+            raise Exception(f"SignatureHashPQ is undefined for input {txin_index} and hash_type=0x{ht:02x}")
+        return digest
+
     def sign_txin(self, txin_index, privkey_bytes, *, bip143_shared_txdigest_fields=None) -> str:
         txin = self.inputs()[txin_index]
         txin.validate_data(for_signing=True)
+        if txin.script_type == 'p2wpqh':
+            from . import pq, pq_slhdsa
+            if not txin.pubkeys or len(txin.pubkeys[0]) != pq_slhdsa.PUBKEY_SIZE:
+                raise Exception("P2WPQH signing requires 32-byte SLH-DSA public key on txin.pubkeys")
+            pubkey_bytes = txin.pubkeys[0]
+            if pq.p2wpqh_script(pubkey_bytes) != txin.scriptpubkey:
+                raise Exception("P2WPQH public key does not match input witness v2 program")
+            ht = txin.sighash if txin.sighash is not None else pq.PQ_SIGHASH_DEFAULT
+            sighash = self.p2wpqh_sighash(txin_index, pubkey_bytes, hash_type=ht)
+            raw_sig_payload = pq_slhdsa.sign_message(privkey_bytes, sighash)
+            full_payload = pq.encode_p2wpqh_sig_payload(raw_sig_payload, ht)
+            return bh2u(full_payload)
         sighash = txin.sighash if txin.sighash is not None else Sighash.ALL
         sighash_type = sighash.to_bytes(length=1, byteorder="big").hex()
         pre_hash = sha256d(bfh(self.serialize_preimage(txin_index,

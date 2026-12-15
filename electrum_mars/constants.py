@@ -57,7 +57,28 @@ class AbstractNet:
     GENESIS: str
     BLOCK_HEIGHT_FIRST_LIGHTNING_CHANNELS: int = 0
     BIP44_COIN_TYPE: int
+    PQ_COIN_TYPE: int = 1
+    PQ_ACTIVATION_HEIGHT: int = 0  # 0 = inactive until scheduled (buried height, D-02)
+    RESCUE_ACTIVATION_HEIGHT: int = 0  # H_r: Emergency Rescue MRC v1 indexing height
+    PQ_REORG_MARGIN: int = 0  # Extra confirmation buffer before wallet creates PQ outputs
     LN_REALM_BYTE: int
+
+    @classmethod
+    def is_pq_active(cls, height: int) -> bool:
+        """Whether P2WPQH (witness v2) consensus rules are active at `height`."""
+        return cls.PQ_ACTIVATION_HEIGHT > 0 and height >= cls.PQ_ACTIVATION_HEIGHT
+
+    @classmethod
+    def is_pq_wallet_safe(cls, tip_height: int) -> bool:
+        """Whether P2WPQH outputs are safe for wallet creation/signing (includes reorg margin)."""
+        if cls.PQ_ACTIVATION_HEIGHT <= 0:
+            return False
+        return (tip_height + 1) >= (cls.PQ_ACTIVATION_HEIGHT + cls.PQ_REORG_MARGIN)
+
+    @classmethod
+    def is_rescue_active(cls, height: int) -> bool:
+        """Whether Emergency Rescue MRC v1 commitment indexing (H_r) is active at `height`."""
+        return cls.RESCUE_ACTIVATION_HEIGHT > 0 and height >= cls.RESCUE_ACTIVATION_HEIGHT
 
     @classmethod
     def max_checkpoint(cls) -> int:
@@ -100,6 +121,10 @@ class BitcoinMainnet(AbstractNet):
     }
     XPUB_HEADERS_INV = inv_dict(XPUB_HEADERS)
     BIP44_COIN_TYPE = 2
+    PQ_COIN_TYPE = 107
+    PQ_ACTIVATION_HEIGHT = 3_642_000  # Locked Stage 1 buried activation height (v29.0.0, ~2027-01-11 UTC)
+    RESCUE_ACTIVATION_HEIGHT = 3_642_000  # H_r bundled with H_pq in Stage 1
+    PQ_REORG_MARGIN = 6  # Require 6 blocks past H_pq before wallet emits mars1z... outputs
     LN_REALM_BYTE = 0
     LN_DNS_SEEDS = [
         'mars.nodes.lightning.directory.',
@@ -115,7 +140,9 @@ class BitcoinTestnet(AbstractNet):
     ADDRTYPE_P2SH = 58
     SEGWIT_HRP = "tmars"
     BOLT11_HRP = SEGWIT_HRP
-    GENESIS = "06e005f86644f15d2e4c62b59a038c798a3b0816ba58dcc8c91e02ce5a685299"
+    PQ_ACTIVATION_HEIGHT = 1
+    RESCUE_ACTIVATION_HEIGHT = 1
+    GENESIS = "395427a340a27e01cf481c7001f6c1d1fdb3b3a1a0dfdb27ff14066444627e42"
     DEFAULT_PORTS = {'t': '51001', 's': '51002'}
     DEFAULT_SERVERS = read_json('servers_testnet.json', {})
     CHECKPOINTS = read_json('checkpoints_testnet.json', [])
@@ -149,8 +176,28 @@ class BitcoinRegtest(BitcoinTestnet):
     NET_NAME = "regtest"
     SEGWIT_HRP = "rmars"
     BOLT11_HRP = SEGWIT_HRP
+    PQ_COIN_TYPE = 1
+    PQ_ACTIVATION_HEIGHT = 1
+    RESCUE_ACTIVATION_HEIGHT = 1
     GENESIS = "530827f38f93b43ed12af0b3ad25a288dc02ed74d6d7857862df51fc56c416f9"
     DEFAULT_SERVERS = read_json('servers_regtest.json', {})
+    CHECKPOINTS = []
+    LN_DNS_SEEDS = []
+
+
+class BitcoinMarsqnet(BitcoinTestnet):
+
+    NET_NAME = "marsqnet"
+    WIF_PREFIX = 0xef
+    ADDRTYPE_P2PKH = 111
+    ADDRTYPE_P2SH = 196
+    SEGWIT_HRP = "mqt"
+    BOLT11_HRP = SEGWIT_HRP
+    PQ_COIN_TYPE = 1
+    PQ_ACTIVATION_HEIGHT = 1
+    RESCUE_ACTIVATION_HEIGHT = 1
+    GENESIS = "61174bcc4b3b9face187ef053b97aad26a07ab227a6647cc6ef38f21d0249a08"
+    DEFAULT_SERVERS = {}
     CHECKPOINTS = []
     LN_DNS_SEEDS = []
 
@@ -203,3 +250,7 @@ def set_testnet():
 def set_regtest():
     global net
     net = BitcoinRegtest
+
+def set_marsqnet():
+    global net
+    net = BitcoinMarsqnet
