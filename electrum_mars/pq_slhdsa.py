@@ -42,23 +42,22 @@ _lib_load_error: Optional[str] = None
 
 def _candidate_library_paths():
     here = os.path.dirname(os.path.abspath(__file__))
+    meipass = getattr(sys, '_MEIPASS', None)
     if sys.platform == 'darwin':
-        return (
-            os.path.join(here, 'libslhdsa.dylib'),
-            'libslhdsa.dylib',
-        )
+        name = 'libslhdsa.dylib'
     elif sys.platform in ('windows', 'win32'):
-        return (
-            os.path.join(here, 'libslhdsa.dll'),
-            'libslhdsa.dll',
-        )
+        name = 'libslhdsa.dll'
     elif 'ANDROID_DATA' in os.environ:
         return ('libslhdsa.so',)
     else:
-        return (
-            os.path.join(here, 'libslhdsa.so'),
-            'libslhdsa.so',
-        )
+        name = 'libslhdsa.so'
+
+    candidates = [os.path.join(here, name)]
+    if meipass:
+        candidates.append(os.path.join(meipass, 'electrum_mars', name))
+        candidates.append(os.path.join(meipass, name))
+    candidates.append(name)
+    return tuple(candidates)
 
 
 def _load_library():

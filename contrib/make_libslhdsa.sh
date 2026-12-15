@@ -11,7 +11,19 @@ OUT_DIR="$ROOT_DIR/electrum_mars"
 # Verify vendored crypto byte-identity before compiling
 bash "$ROOT_DIR/contrib/check_slhdsa_vendor.sh"
 
-CC="${CC:-cc}"
+if [ -z "${CC:-}" ]; then
+    for cand in cc gcc clang /c/msys64/mingw64/bin/gcc /mingw64/bin/gcc; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            CC="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "${CC:-}" ]; then
+    echo "ERROR: No C compiler found (tried cc, gcc, clang, mingw64 gcc)" >&2
+    exit 1
+fi
+
 CFLAGS="${CFLAGS:--O2 -std=c11 -Wall -Wextra -fvisibility=hidden}"
 
 SOURCES=(
@@ -26,7 +38,8 @@ UNAME_S="$(uname -s)"
 case "$UNAME_S" in
     Darwin)
         OUT_LIB="$OUT_DIR/libslhdsa.dylib"
-        $CC $CFLAGS -fPIC -dynamiclib \
+        MINOS="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
+        "$CC" $CFLAGS -mmacosx-version-min="$MINOS" -fPIC -dynamiclib \
             -install_name "@loader_path/libslhdsa.dylib" \
             -I"$SRC_DIR/slhdsa" \
             "${SOURCES[@]}" \
@@ -34,14 +47,18 @@ case "$UNAME_S" in
         ;;
     MINGW*|MSYS*|CYGWIN*)
         OUT_LIB="$OUT_DIR/libslhdsa.dll"
-        $CC $CFLAGS -shared \
+        EXTRA_LDFLAGS=""
+        if "$CC" --version 2>/dev/null | grep -qi gcc; then
+            EXTRA_LDFLAGS="-static-libgcc"
+        fi
+        "$CC" $CFLAGS -shared $EXTRA_LDFLAGS \
             -I"$SRC_DIR/slhdsa" \
             "${SOURCES[@]}" \
             -o "$OUT_LIB"
         ;;
     *)
         OUT_LIB="$OUT_DIR/libslhdsa.so"
-        $CC $CFLAGS -fPIC -shared \
+        "$CC" $CFLAGS -fPIC -shared \
             -I"$SRC_DIR/slhdsa" \
             "${SOURCES[@]}" \
             -o "$OUT_LIB"

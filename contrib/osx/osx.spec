@@ -38,6 +38,10 @@ hiddenimports += ['electrum_mars.plugins.atomic_swap.orderbook']
 hiddenimports += ['electrum_mars.plugins.atomic_swap.automaker']
 hiddenimports += ['electrum_mars.atomic_swap_htlc']
 hiddenimports += ['electrum_mars.btc_monitor']
+hiddenimports += ['electrum_mars.pq']
+hiddenimports += ['electrum_mars.pq_slhdsa']
+hiddenimports += ['electrum_mars.pq_migration']
+hiddenimports += ['electrum_mars.gui.qt.pq_migration_dialog']
 
 datas = [
     (electrum + PYPKG + '/*.json', PYPKG),
@@ -59,6 +63,8 @@ datas += collect_data_files('bitbox02')
 binaries = [(electrum + "electrum_mars/libusb-1.0.dylib", ".")]
 binaries += [(electrum + "electrum_mars/libsecp256k1.0.dylib", ".")]
 binaries += [(electrum + "electrum_mars/libzbar.0.dylib", ".")]
+binaries += [(electrum + "electrum_mars/libslhdsa.dylib", ".")]
+binaries += [(electrum + "electrum_mars/libslhdsa.dylib", "electrum_mars")]
 
 # Workaround for "Retro Look":
 binaries += [b for b in collect_dynamic_libs('PyQt5') if 'macstyle' in b[0]]
