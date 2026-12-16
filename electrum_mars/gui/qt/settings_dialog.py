@@ -304,6 +304,8 @@ class SettingsDialog(QDialog, QtEventListener):
                 self.wallet.use_change = usechange_result
                 self.wallet.db.put('use_change', self.wallet.use_change)
                 multiple_cb.setEnabled(self.wallet.use_change)
+                if hasattr(self.window, 'update_address_hygiene_banner'):
+                    self.window.update_address_hygiene_banner()
         usechange_cb.stateChanged.connect(on_usechange)
         usechange_cb.setToolTip(_('Using change addresses makes it more difficult for other people to track your transactions.'))
 

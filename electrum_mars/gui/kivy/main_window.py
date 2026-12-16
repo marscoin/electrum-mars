@@ -212,7 +212,7 @@ class ElectrumWindow(App, Logger, EventListener):
     def on_enable_debug_logs(self, instance, x):
         self.electrum_config.set_key('gui_enable_debug_logs', self.enable_debug_logs, True)
 
-    use_change = BooleanProperty(False)
+    use_change = BooleanProperty(True)
     def on_use_change(self, instance, x):
         if self.wallet:
             self.wallet.use_change = self.use_change

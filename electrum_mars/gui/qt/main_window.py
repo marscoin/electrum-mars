@@ -278,6 +278,18 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         if scrypt_banner:
             vbox.addWidget(scrypt_banner)
 
+        # Address-reuse / imported-key warning banner (WO-004)
+        self.address_hygiene_banner = QLabel()
+        self.address_hygiene_banner.setTextFormat(Qt.RichText)
+        self.address_hygiene_banner.setStyleSheet(
+            "background-color: #fff3cd; color: #856404; "
+            "padding: 8px; border: 1px solid #ffc107; border-radius: 4px; "
+            "margin: 4px;"
+        )
+        self.address_hygiene_banner.setWordWrap(True)
+        self.address_hygiene_banner.hide()
+        vbox.addWidget(self.address_hygiene_banner)
+
         vbox.addWidget(tabs)
         vbox.addWidget(coincontrol_sb)
 
@@ -547,6 +559,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         else:
             self.show()
         self.watching_only_changed()
+        self.update_address_hygiene_banner()
         run_hook('load_wallet', wallet, self)
         try:
             wallet.try_detecting_internal_addresses_corruption()
@@ -570,6 +583,19 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         if constants.net.TESTNET:
             name += " " + constants.net.NET_NAME.capitalize()
         return f"{name} {ELECTRUM_VERSION}"
+
+    def update_address_hygiene_banner(self):
+        """Show a non-blocking amber banner on imported-key wallets or HD wallets with change disabled."""
+        banner = getattr(self, 'address_hygiene_banner', None)
+        if banner is None or not getattr(self, 'wallet', None):
+            return
+        warning = self.wallet.get_address_hygiene_warning()
+        if warning:
+            import html
+            banner.setText(f'\u26a0\ufe0f  <b>{_("Address reuse warning:")}</b> {html.escape(warning)}')
+            banner.show()
+        else:
+            banner.hide()
 
     def watching_only_changed(self):
         name_and_version = self.get_app_name_and_version_str()
