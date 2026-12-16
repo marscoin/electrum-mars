@@ -11,8 +11,15 @@ OUT_DIR="$ROOT_DIR/electrum_mars"
 # Verify vendored crypto byte-identity before compiling
 bash "$ROOT_DIR/contrib/check_slhdsa_vendor.sh"
 
+UNAME_S="$(uname -s)"
+case "$UNAME_S" in
+    MINGW*|MSYS*|CYGWIN*)
+        export PATH="$PATH:/c/msys64/mingw64/bin:/c/ProgramData/mingw64/mingw64/bin:/mingw64/bin"
+        ;;
+esac
+
 if [ -z "${CC:-}" ]; then
-    for cand in cc gcc clang /c/msys64/mingw64/bin/gcc /mingw64/bin/gcc; do
+    for cand in cc gcc clang; do
         if command -v "$cand" >/dev/null 2>&1; then
             CC="$cand"
             break
@@ -20,7 +27,7 @@ if [ -z "${CC:-}" ]; then
     done
 fi
 if [ -z "${CC:-}" ]; then
-    echo "ERROR: No C compiler found (tried cc, gcc, clang, mingw64 gcc)" >&2
+    echo "ERROR: No C compiler found (tried cc, gcc, clang)" >&2
     exit 1
 fi
 
@@ -34,7 +41,6 @@ SOURCES=(
     "$SRC_DIR/slhdsa_shim.c"
 )
 
-UNAME_S="$(uname -s)"
 case "$UNAME_S" in
     Darwin)
         OUT_LIB="$OUT_DIR/libslhdsa.dylib"

@@ -5,6 +5,11 @@
 *.bat    text eol=crlf
 *.ps1    text eol=crlf
 
+# Keep shell scripts and vendored SLH-DSA sources strictly LF so sha256sum
+# vendor manifest checks match byte-for-byte on Windows runners
+*.sh                            text eol=lf
+electrum_mars/crypto/slhdsa/**  text eol=lf
+
 # Never perform LF normalization on these files
 *.ico    binary
 *.jar    binary
